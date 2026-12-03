@@ -275,6 +275,8 @@ fn check_autostart_status() -> bool {
 }
 
 fn spawn_ui_window(flag: &'static std::sync::atomic::AtomicBool, page: &'static str) {
+    use std::process::Stdio;
+
     if flag
         .compare_exchange(
             false,
@@ -287,26 +289,42 @@ fn spawn_ui_window(flag: &'static std::sync::atomic::AtomicBool, page: &'static 
         return;
     }
 
-    let child = std::env::current_exe().ok().and_then(|exe| {
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(["ui", page]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.spawn().ok()
-    });
-
-    if let Some(mut child) = child {
-        std::thread::spawn(move || {
-            let _ = child.wait();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            tracing::error!("Failed to locate current executable for '{page}': {e}");
             flag.store(false, std::sync::atomic::Ordering::Release);
-        });
-    } else {
-        tracing::error!("Failed to spawn GUI window for '{page}'");
-        flag.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        }
+    };
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["ui", page])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
+        Err(e) => {
+            tracing::error!(
+                "Failed to spawn GUI window for '{page}' (exe={}): {e}",
+                exe.display()
+            );
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
