@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub async fn start_background_task() {
     let mut interval = tokio::time::interval(Duration::from_mins(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         interval.tick().await;

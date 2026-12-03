@@ -218,6 +218,9 @@ pub fn run() -> ExitCode {
                                 tracing::error!("Failed to save scheduler state: {e}");
                                 item_pause.set_checked(!is_paused);
                             }
+                        } else {
+                            tracing::error!("Failed to load config to toggle scheduler state");
+                            item_pause.set_checked(!is_paused);
                         }
                     } else if event.id == item_autostart.id() {
                         let is_enabled = item_autostart.is_checked();
@@ -360,6 +363,22 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    static ACTION_IN_PROGRESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    if ACTION_IN_PROGRESS
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        tracing::info!("Ignoring tray wallpaper action while another action is already running");
+        return;
+    }
+
     std::thread::spawn(move || {
         // catch_unwind so a panic in a tray action doesn't kill the thread silently
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -379,6 +398,8 @@ where
                 Err(e) => tracing::error!("Failed to create tokio runtime: {e}"),
             }
         }));
+
+        ACTION_IN_PROGRESS.store(false, std::sync::atomic::Ordering::Release);
 
         if let Err(e) = result {
             tracing::error!("Tray action panicked: {e:?}");

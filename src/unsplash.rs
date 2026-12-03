@@ -67,7 +67,9 @@ impl UnsplashClient {
     #[allow(clippy::missing_panics_doc)]
     pub fn new(access_key: &str) -> Self {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
+            .user_agent(concat!("wallp/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("Failed to build HTTP client");
         Self {
@@ -180,7 +182,7 @@ impl UnsplashClient {
         }
 
         // Write to a sibling temporary file first so partial writes never leave corrupt images
-        let tmp_path = path.with_extension("jpg.tmp");
+        let tmp_path = path.with_extension(format!("jpg.tmp.{}", std::process::id()));
         let write_result = async {
             let mut file = tokio::fs::File::create(&tmp_path)
                 .await

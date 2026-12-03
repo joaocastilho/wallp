@@ -201,6 +201,19 @@ pub struct SelectionContext {
     pub blocked_ids: HashSet<String>,
 }
 
+/// Mix timestamp and history state with a `SplitMix64` step so the resulting seed is well-distributed
+/// across all platforms (including Windows where `timestamp_subsec_nanos` is a multiple of 100).
+#[must_use]
+pub const fn mix_seed(timestamp_secs: i64, subsec_nanos: u32, history_len: usize) -> u64 {
+    let mut z = timestamp_secs.cast_unsigned()
+        ^ (subsec_nanos as u64).rotate_left(17)
+        ^ (history_len as u64).rotate_left(33);
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Decide whether this fetch should use a seasonal query vs. evergreen user collections.
 /// `roll` should be in `0..100`.
 #[must_use]
@@ -645,5 +658,17 @@ mod tests {
             Some(100),
         );
         assert!(is_off_season(&surfer, Season::Winter));
+    }
+
+    #[test]
+    fn test_mix_seed_distributes_windows_100ns_ticks() {
+        let mut rolls = HashSet::new();
+        for i in 0..50u32 {
+            // Simulate Windows 100ns FILETIME multiples
+            let seed = mix_seed(1_700_000_000 + i64::from(i), i * 100, i as usize);
+            rolls.insert(seed % 100);
+        }
+        // Should cover many distinct buckets, never stuck at 0
+        assert!(rolls.len() > 25);
     }
 }

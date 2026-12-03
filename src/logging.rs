@@ -15,7 +15,11 @@ pub fn init() -> anyhow::Result<()> {
     let data_dir = AppData::get_data_dir()?;
     std::fs::create_dir_all(&data_dir)?;
 
-    let file_appender = rolling::daily(&data_dir, "wallp.log");
+    let file_appender = rolling::Builder::new()
+        .rotation(rolling::Rotation::DAILY)
+        .filename_prefix("wallp.log")
+        .max_log_files(7)
+        .build(&data_dir)?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     // Leak the guard so it lives for the entire process lifetime.

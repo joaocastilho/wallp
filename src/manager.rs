@@ -246,7 +246,12 @@ async fn fetch_best_candidate(
         blocked_ids: app_data.blocked_ids.iter().cloned().collect(),
     };
 
-    let seed = Utc::now().timestamp_subsec_nanos() as usize;
+    let now = Utc::now();
+    let seed = selector::mix_seed(
+        now.timestamp(),
+        now.timestamp_subsec_nanos(),
+        app_data.history.len(),
+    );
     #[allow(clippy::cast_possible_truncation)]
     let roll = (seed % 100) as u8;
     let use_seasonal = selector::should_use_seasonal(
@@ -256,7 +261,8 @@ async fn fetch_best_candidate(
     );
 
     if use_seasonal {
-        let query = selector::pick_seasonal_query(season, seed);
+        #[allow(clippy::cast_possible_truncation)]
+        let query = selector::pick_seasonal_query(season, (seed >> 16) as usize);
         tracing::info!("Fetching seasonal batch ({season}) with query: {query}");
         match client
             .fetch_random_batch(&[], Some(query), CANDIDATE_BATCH_SIZE)
