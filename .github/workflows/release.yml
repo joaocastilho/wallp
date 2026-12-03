@@ -5,6 +5,11 @@ on:
     tags:
       - '*'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag_name:
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -87,7 +92,12 @@ jobs:
           fetch-depth: 0
 
       - name: Get latest tag
-        run: echo "TAG_NAME=$(git describe --tags --abbrev=0)" >> $GITHUB_ENV
+        run: |
+          if [ -n "${{ inputs.tag_name }}" ]; then
+            echo "TAG_NAME=${{ inputs.tag_name }}" >> $GITHUB_ENV
+          else
+            echo "TAG_NAME=$(git describe --tags --abbrev=0)" >> $GITHUB_ENV
+          fi
 
       - name: Download artifacts
         uses: actions/download-artifact@v4

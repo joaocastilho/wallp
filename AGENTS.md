@@ -2,11 +2,12 @@
 
 ## Project Overview
 
-**Wallp** is a cross-platform desktop wallpaper manager built in Rust. It fetches random wallpapers from Unsplash and manages automatic cycling, history navigation, and system tray integration.
+**Wallp** is a cross-platform desktop wallpaper manager built in Rust. It fetches curated, seasonally aware wallpapers from Unsplash, scores candidate batches by quality and time-of-day mood, and manages automatic cycling, history navigation, blocklisting, and system tray integration.
 
 - **Platforms**: Windows, macOS, Linux
 - **Edition**: Rust 2024
 - **Binary Name**: `wallp` (or `wallp.exe` on Windows)
+- **Version**: Single source of truth in `Cargo.toml` (read automatically by `build.rs` and `src/main.rs`)
 
 ---
 
@@ -30,7 +31,7 @@ cargo build
 cargo build --release
 
 # Check (compile without running)
-cargo check
+cargo check --all-targets
 
 # Run
 cargo run --release
@@ -38,7 +39,7 @@ cargo run --release
 
 ---
 
-## Testing
+## Testing & Linting
 
 ```bash
 # Run all tests
@@ -53,36 +54,44 @@ cargo test test_name
 # Run integration tests
 cargo test --test integration_tests
 
-# Run clippy lints
+# Run clippy lints (CI enforces strict pedantic checks)
 cargo clippy --all-targets -- -D warnings -W clippy::pedantic
 
 # Check formatting
 cargo fmt -- --check
 ```
 
-**Test Results**: 51 tests (41 unit + 7 integration + 2 CLI + 1 other)
+**Test Suite**: 76 tests (65 unit + 7 integration + 4 CLI).
 
 ---
 
 ## Project Structure
 
-```
+```text
 wallp/
 ├── src/
-│   ├── main.rs       # Entry point, CLI parsing, Windows console handling
-│   ├── cli.rs        # CLI commands, setup wizard, autostart, PATH management
-│   ├── config.rs     # AppData, Config, State, Wallpaper structs + persistence
-│   ├── manager.rs    # Wallpaper fetching and setting logic
-│   ├── unsplash.rs   # Unsplash API client
-│   ├── scheduler.rs  # Background task scheduler
-│   └── tray.rs      # System tray implementation
+│   ├── main.rs       # Entry point, Windows console detection/detachment, banner
+│   ├── lib.rs        # Library module exports
+│   ├── cli.rs        # CLI commands (clap), setup wizard, autostart, PATH management
+│   ├── config.rs     # AppData, Config, Hemisphere, Mood, State, Wallpaper + atomic persistence
+│   ├── selector.rs   # Seasonal queries, off-season keyword filter, mood/luminance & quality scoring
+│   ├── manager.rs    # Batch candidate fetching, wallpaper & lockscreen setting, history, dislike
+│   ├── unsplash.rs   # Unsplash API client (batch random fetch, Imgix raw sizing, atomic downloads)
+│   ├── scheduler.rs  # Background cycling task (MissedTickBehavior::Skip, 15m error backoff)
+│   ├── tray.rs       # System tray menu, watchdog thread, concurrency-guarded actions
+│   └── logging.rs    # Daily rolling file logger (capped at 7 files) + panic hook
 ├── tests/
 │   ├── integration_tests.rs
 │   ├── cli_tests.rs
-│   └── cli_repro.rs
-├── build.rs          # Windows resource compilation (icon, metadata)
-├── Cargo.toml        # Dependencies and metadata
-└── icon.ico / icon.png  # App icons
+│   ├── cli_repro.rs
+│   └── tray_tests.rs
+├── .github/workflows/
+│   ├── ci.yml           # Lint, cross-platform test matrix, cargo-audit
+│   ├── auto-version.yml # Conventional-commit semver auto-bump & tag on push to main
+│   └── release.yml      # Cross-platform release binaries + Windows MSI
+├── build.rs          # Windows icon/version resource compilation + build timestamp
+├── Cargo.toml        # Dependencies and package metadata
+└── icon.ico / icon.png
 ```
 
 ---
@@ -91,78 +100,91 @@ wallp/
 
 | Dependency | Version | Purpose |
 |------------|---------|---------|
-| `tao` | 0.34.5 | Window/t tray event loop |
-| `tray-icon` | 0.21.3 | System tray |
-| `wallpaper` | 3.2.0 | Set desktop wallpaper |
-| `reqwest` | 0.13.1 | HTTP client for Unsplash API |
-| `tokio` | 1.49.0 | Async runtime |
-| `chrono` | 0.4.43 | Date/time handling |
+| `tao` | 0.38.0 | System tray event loop |
+| `tray-icon` | 0.28.0 | Native system tray icon & menu |
+| `wallpaper` | 3.2.0 | Desktop wallpaper setter |
+| `reqwest` | 0.13.5 | Async HTTP client for Unsplash API |
+| `tokio` | 1.54.1 | Async runtime (lazy single-threaded runtimes in CLI/tray/scheduler) |
+| `chrono` | 0.4.45 | Date/time, local season & hour detection |
+| `clap` | 4.6.10 | CLI argument parsing |
 | `dialoguer` | 0.12.0 | Interactive CLI prompts |
 | `single-instance` | 0.3.3 | Prevent multiple tray instances |
 | `auto-launch` | 0.6.0 | Auto-start on login |
-| `directories` | 6.0.0 | Platform-specific config dirs |
+| `directories` | 6.0.0 | Platform-specific config/data dirs |
+| `tracing` / `tracing-appender` | 0.1.44 / 0.2.5 | Structured rolling file logs |
+| `which` | 8.0.6 | PATH detection |
 
 ### Platform-Specific
 
 | Platform | Dependencies |
 |----------|--------------|
-| Windows | `windows` 0.62.2, `winreg` 0.55.0, `winres` (build) |
-| Unix | `notify-rust` 4.11.3 |
+| Windows | `windows` 0.101.0, `winreg` 0.56.0, `notify-rust` 4.19.0, `winres` 0.1.12 (build) |
+| Unix | `notify-rust` 4.19.0 |
 
 ---
 
 ## Code Organization
 
-### Entry Point (`main.rs`)
+### Entry Point (`src/main.rs`)
 
-- Parses CLI arguments using `clap`
-- Handles Windows console detachment for tray mode
-- Routes to setup wizard or command handler
+- Parses CLI arguments via `cli::Cli`
+- Handles Windows console detection (`GetConsoleProcessList`) and detachment (`FreeConsole`) for tray mode
+- Routes to `cli::setup_wizard()`, `cli::handle_command()`, or `tray::run()`
 
-### CLI Commands (`cli.rs`)
+### CLI Commands (`src/cli.rs`)
 
-- `init_wizard()`: Interactive setup
-- `handle_command()`: Route subcommands
-- `setup_autostart()`: Platform-specific autostart
-- `add_to_path_*` / `remove_from_path_*`: PATH management
-- `handle_uninstall()`: Cleanup and self-deletion
+- `Commands`: `New`, `Next`, `Prev`, `Dislike`, `Info`, `Set`, `Status`, `List`, `Settings`, `Folder`, `Config`, `Setup`, `Seasonal`, `Lockscreen`, `Uninstall`
+- `setup_wizard()`: Interactive installation and settings editor
+- `handle_command()`: Routes subcommands; lazily creates a single-threaded Tokio runtime only for async commands
+- `setup_autostart()`: Platform-specific autostart registration
+- `add_to_path_*` / `remove_from_path_*`: PATH management (broadcasts `WM_SETTINGCHANGE` on Windows)
+- `handle_uninstall()`: Stops background processes, cleans up files/PATH/autostart, and schedules self-deletion
 
-### Configuration (`config.rs`)
+### Configuration (`src/config.rs`)
 
-- `AppData`: Root config structure (config + state + history)
-- `Config`: User settings (API key, interval, collections, retention)
-- `State`: Runtime state (is_running, next_run_at, current_index)
+- `AppData`: Root persistence structure (`config`, `state`, `history`, `blocked_ids`)
+- `Config`: User settings (`unsplash_access_key`, `collections`, `custom_collections`, `interval_minutes`, `retention_days`, `lockscreen_enabled`, `lockscreen_collections`, `seasonal_enabled`, `hemisphere`, `seasonal_ratio`, `mood`, `min_width`)
+- `State`: Runtime state (`is_running`, `next_run_at`, `last_run_at`, `current_wallpaper_id`, `current_history_index`)
 - `Wallpaper`: Historical wallpaper record
+- `AppData::save_to()`: Atomic write via PID-scoped temporary file + rename
+- `cleanup_old_wallpapers_in()`: Prunes expired wallpapers and re-syncs `current_history_index`
 
-**Config Location**:
-- Windows: `%APPDATA%\wallp\wallp.json`
-- Linux: `~/.config/wallp/wallp.json`
+**Config & Data Locations**:
+- Windows: `%LOCALAPPDATA%\wallp\wallp.json` (data & wallpapers in `%LOCALAPPDATA%\wallp\`)
+- Linux: `~/.config/wallp/wallp.json` (data & wallpapers in `~/.local/share/wallp/`)
 - macOS: `~/Library/Application Support/wallp/wallp.json`
 
-### Manager (`manager.rs`)
+### Smart Selector (`src/selector.rs`)
 
-- `new()`: Fetch and set new wallpaper
-- `next()`: Navigate forward (or fetch new)
-- `prev()`: Navigate backward in history
-- `get_current_wallpaper()`: Get current wallpaper info
-- `fetch_and_set_new()`: Core logic for fetching from Unsplash
+- `Season::from_month()` / `Season::current()`: Hemisphere-aware season detection (`North` / `South`)
+- `mix_seed()`: `SplitMix64` seed mixer avoiding Windows 100ns `FILETIME` modulo bias
+- `is_off_season()`: Word-boundary matching for single words + substring matching for multi-word phrases
+- `hex_to_luminance()` & `resolve_mood()`: Perceived luminance matching for `Auto` (time-of-day), `Dark`, `Bright`, `Any`
+- `score_photo()` & `select_best_photo()`: Excludes `history` and `blocked_ids`, filters off-season photos, and ranks by resolution, 16:9 aspect ratio, mood luminance, log-scaled `likes`, and seasonal affinity
 
-### Unsplash Client (`unsplash.rs`)
+### Manager (`src/manager.rs`)
 
-- `fetch_random()`: Get random photo from collections
-- `download_image()`: Download and save image file
+- `new()`: Fetch a batch of 15 candidates (weighted seasonal query vs. evergreen collections), score, download, and apply
+- `next()` / `prev()` / `set_by_index()`: Clamped history navigation with missing-file recovery
+- `dislike()`: Adds current photo ID to `blocked_ids`, removes file/history entry, and fetches a replacement
+- `set_lockscreen_from_file()`: Best-effort Windows LockScreen sync (logs warning on failure without aborting desktop update)
 
-### Scheduler (`scheduler.rs`)
+### Unsplash Client (`src/unsplash.rs`)
 
-- `start_background_task()`: Runs every 60 seconds
-- `check_and_run()`: Checks if it's time for next wallpaper
+- `fetch_random_batch()`: Fetches up to 30 landscape candidates per API call by `query` or `collections`
+- `UnsplashPhoto::download_url()`: Appends Imgix sizing params (`w=3840&q=85&fm=jpg&fit=max`) to `urls.raw` with `urls.full` fallback
+- `download_image()`: Atomic download via PID-scoped temp file with 10s connect / 30s request timeouts and `User-Agent`
 
-### System Tray (`tray.rs`)
+### Scheduler (`src/scheduler.rs`)
 
-- Single instance enforcement
-- Menu construction with autostart toggle
-- Icon loading from embedded resources
-- Event handling for menu actions
+- `start_background_task()`: Checks every 60 seconds with `MissedTickBehavior::Skip` (no tick burst after sleep)
+- `check_and_run()`: Applies 15-minute backoff on errors to protect Unsplash API rate limits
+
+### System Tray (`src/tray.rs`)
+
+- Single-instance enforcement (`single-instance`)
+- Watchdog thread keeping the scheduler alive
+- `AtomicBool` guards preventing overlapping wallpaper actions (`ACTION_IN_PROGRESS`) and duplicate Info/Setup windows
 
 ---
 
@@ -170,105 +192,37 @@ wallp/
 
 ### Adding a New CLI Command
 
-1. Add to `Commands` enum in `main.rs`
-2. Implement handler in `cli.rs::handle_command()`
-3. Add tests if appropriate
+1. Add a variant to `Commands` in `src/cli.rs`
+2. Update `Commands::group_index()` and `Commands::all_commands()` in `src/cli.rs`
+3. Handle it in `cli.rs::handle_command()` (use `run_async(...)` if async)
+4. If the command should work before first-run setup, add it to `needs_init` in `src/main.rs`
+5. Add unit/CLI tests
 
-### Adding Configuration Option
+### Adding a Configuration Option
 
-1. Add field to `Config` struct in `config.rs`
-2. Add to `set()` method for `config set` command
-3. Add to `show()` method for `config` display
-4. Add default in `Config::default()`
-
-### Modifying Platform-Specific Code
-
-| Feature | Location |
-|---------|-----------|
-| Windows autostart | `cli.rs::build_auto_launch()` with `winreg` |
-| Linux autostart | `cli.rs::build_auto_launch()` with freedesktop |
-| macOS autostart | `cli.rs::build_auto_launch()` with `MacOSLaunchMode::LaunchAgent` |
-| Console detachment | `main.rs::win_utils` module |
-| PATH modification | `cli.rs::add_to_path_windows()` / `add_to_path_unix()` |
-| Tray notifications | `tray.rs` with `notify_rust` |
+1. Add the field to `Config` in `src/config.rs` with a default in `Config::default()` (`Config` already uses `#[serde(default)]` for backwards compatibility)
+2. Display it in `Commands::Settings` in `src/cli.rs`
+3. Expose CLI flags/subcommand or wizard prompt if user-configurable
+4. Add serialization/default tests
 
 ### Updating Dependencies
 
-Update version in `Cargo.toml`, then run:
+Update versions in `Cargo.toml`, then run:
 ```bash
 cargo update
-cargo build
+cargo clippy --all-targets -- -D warnings -W clippy::pedantic
 cargo test
 ```
 
 ---
 
-## Platform-Specific Notes
+## CI/CD & Automatic Versioning
 
-### Windows
-
-- Uses registry for autostart (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`)
-- Uses registry for PATH modification (`HKCU\Environment`)
-- Console detachment via `FreeConsole()` API
-- Icon compiled from `icon.ico` via `winres`
-
-### Linux
-
-- Uses freedesktop autostart (`~/.config/autostart/wallp.desktop`)
-- Modifies shell profiles (`.bashrc`, `.bash_profile`, `.zshrc`, `.zprofile`)
-- Requires `libgtk-3-dev` and `libappindicator3-dev` for tray
-
-### macOS
-
-- Uses LaunchAgent for autostart
-- Modifies shell profiles
-- Requires `libnotify` for notifications
-
----
-
-## Testing Guidelines
-
-1. **Unit Tests**: Test pure functions in `src/.../tests` modules
-2. **Integration Tests**: Test file I/O, config serialization in `tests/`
-3. **CLI Tests**: Test CLI parsing in `tests/cli_*.rs`
-4. **Platform Testing**: Test on all 3 platforms before merging
-
-### Key Test Patterns
-
-- Use `tempfile::TempDir` for file operations
-- Mock external services (Unsplash API) - tests use deserialization
-- Test edge cases: empty collections, invalid JSON, missing files
-
----
-
-## CI/CD
-
-GitHub Actions workflow in `.github/workflows/ci.yml`:
-
-1. Runs on: Ubuntu, Windows, macOS
-2. Installs platform-specific dependencies
-3. Checks formatting (`cargo fmt`)
-4. Runs clippy with strict warnings
-5. Builds and tests
-
----
-
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| Build fails on Linux | Install: `sudo apt-get install libgtk-3-dev libappindicator3-dev xdotool libxdo-dev` |
-| Build fails on macOS | Install Xcode: `xcode-select --install` |
-| Notifications not working on macOS | Install libnotify: `brew install libnotify` |
-| Tray icon missing | Check desktop environment support |
-| Tests fail | Ensure dependencies installed for your platform |
-
----
-
-## Release Process
-
-1. Update version in `Cargo.toml`
-2. Update `build.rs` version strings
-3. Run full test suite on all platforms
-4. Build release: `cargo build --release`
-5. Create GitHub release with binary artifacts
+- **CI (`.github/workflows/ci.yml`)**: Runs `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings -W clippy::pedantic`, cross-platform tests (Ubuntu, Windows, macOS), and `cargo-audit`.
+- **Auto Version & Release (`.github/workflows/auto-version.yml` + `release.yml`)**:
+  - Uses **Conventional Commits** on pushes to `main`:
+    - `feat!:` / `fix!:` / `BREAKING CHANGE:` → **Major** bump (`X.0.0`)
+    - `feat:` → **Minor** bump (`x.Y.0`)
+    - `fix:` / `perf:` / `refactor:` → **Patch** bump (`x.y.Z`)
+  - Automatically updates `Cargo.toml` and `Cargo.lock`, commits `chore(release): bump version to X.Y.Z`, creates and pushes tag `X.Y.Z`, and triggers `.github/workflows/release.yml` to build and publish Windows (`.exe` + `.msi`), macOS, and Linux binaries.
+  - Because `build.rs` and `src/main.rs` read `CARGO_PKG_VERSION`, no manual version edits are needed outside `Cargo.toml`.
