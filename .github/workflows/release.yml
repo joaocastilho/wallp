@@ -100,43 +100,66 @@ jobs:
           fi
 
       - name: Generate human-friendly release notes
+        env:
+          REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          TAG="${TAG_NAME}"
-          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || echo "")
+          python3 - <<'PY'
+          import os, re, subprocess, pathlib
 
-          # 1. Prefer curated product-focused notes from CHANGELOG.md if a section for this tag exists
-          if [ -f CHANGELOG.md ] && grep -qE "^## ${TAG}(\s|$)" CHANGELOG.md; then
-            awk -v tag="$TAG" '
-              $0 ~ "^## " tag "([[:space:]]|$)" { in_section=1; next }
-              /^## / && in_section { exit }
-              in_section { print }
-            ' CHANGELOG.md | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba' -e '}' > release_notes.md
-          else
-            # 2. Otherwise auto-generate clean, non-technical bullets from user-facing commits
-            RANGE="${PREV_TAG:+${PREV_TAG}..${TAG}}"
-            COMMITS=$(git log ${RANGE:-$TAG} --pretty=format:"%s" --no-merges)
+          tag = os.environ["TAG_NAME"].strip()
+          repo = os.environ["REPO"].strip()
 
-            FEATURES=$(echo "$COMMITS" | grep -E '^feat(\([^)]+\))?!?:' | sed -E 's/^feat(\([^)]+\))?!?:[[:space:]]*//' | sed -E 's/^(.)/\U\1/' | sed 's/^/- /' || true)
-            FIXES=$(echo "$COMMITS" | grep -E '^(fix|perf)(\([^)]+\))?!?:' | sed -E 's/^(fix|perf)(\([^)]+\))?!?:[[:space:]]*//' | sed -E 's/^(.)/\U\1/' | sed 's/^/- /' || true)
+          prev_res = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+              capture_output=True, text=True
+          )
+          prev_tag = prev_res.stdout.strip() if prev_res.returncode == 0 else ""
 
-            : > release_notes.md
-            if [ -n "$FEATURES" ]; then
-              printf "### What's New\n%s\n\n" "$FEATURES" >> release_notes.md
-            fi
-            if [ -n "$FIXES" ]; then
-              printf "### Improvements & Fixes\n%s\n\n" "$FIXES" >> release_notes.md
-            fi
-            if [ ! -s release_notes.md ]; then
-              printf -- "- General improvements and maintenance updates.\n" >> release_notes.md
-            fi
-          fi
+          body = ""
+          changelog = pathlib.Path("CHANGELOG.md")
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8").replace("\r\n", "\n")
+              m = re.search(
+                  rf"^##\s+{re.escape(tag)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                  text,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              if m:
+                  body = m.group(1).strip()
 
-          if [ -n "$PREV_TAG" ]; then
-            printf "\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" "${{ github.repository }}" "$PREV_TAG" "$TAG" >> release_notes.md
-          fi
+          if not body:
+              rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+              commits = subprocess.run(
+                  ["git", "log", rev_range, "--pretty=format:%s", "--no-merges"],
+                  capture_output=True, text=True, check=True
+              ).stdout.splitlines()
 
-          cat release_notes.md
+              features, fixes = [], []
+              for line in commits:
+                  m_feat = re.match(r"^feat(?:\([^)]+\))?!?:\s*(.+)$", line)
+                  m_fix = re.match(r"^(?:fix|perf)(?:\([^)]+\))?!?:\s*(.+)$", line)
+                  if m_feat:
+                      s = m_feat.group(1).strip()
+                      features.append(f"- {s[0].upper()}{s[1:]}")
+                  elif m_fix:
+                      s = m_fix.group(1).strip()
+                      fixes.append(f"- {s[0].upper()}{s[1:]}")
+
+              parts = []
+              if features:
+                  parts.append("### What's New\n" + "\n".join(features))
+              if fixes:
+                  parts.append("### Improvements & Fixes\n" + "\n".join(fixes))
+              body = "\n\n".join(parts) if parts else "- General improvements and maintenance updates."
+
+          if prev_tag:
+              body = f"{body}\n\n**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}\n"
+          else:
+              body = f"{body}\n"
+
+          pathlib.Path("release_notes.md").write_text(body, encoding="utf-8")
+          print(body)
+          PY
 
       - name: Download artifacts
         uses: actions/download-artifact@v4

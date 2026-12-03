@@ -127,8 +127,7 @@ impl Commands {
                 let name = sub.get_name().to_string();
                 let about = sub
                     .get_about()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(std::string::ToString::to_string);
                 let variant = match name.as_str() {
                     "next" => Self::Next,
                     "prev" => Self::Prev,
@@ -1698,9 +1697,7 @@ fn handle_uninstall() -> Result<()> {
 
         #[cfg(target_os = "windows")]
         {
-            let data_dir = AppData::get_data_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let data_dir = AppData::get_data_dir().map_or_default(|p| p.display().to_string());
 
             let escaped_exe_path = powershell_escape(&exe_path);
             let escaped_data_dir = powershell_escape(&data_dir);
@@ -1719,15 +1716,10 @@ Remove-Item -LiteralPath "{escaped_data_dir}" -Recurse -Force -ErrorAction Silen
         #[cfg(target_os = "linux")]
         {
             let exe_path = current_exe.display().to_string();
-            let data_dir = AppData::get_data_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let config_dir = AppData::get_config_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let binary_dir = AppData::get_binary_dir()
-                .map(|p| p.join("wallp").display().to_string())
-                .unwrap_or_default();
+            let data_dir = AppData::get_data_dir().map_or_default(|p| p.display().to_string());
+            let config_dir = AppData::get_config_dir().map_or_default(|p| p.display().to_string());
+            let binary_dir =
+                AppData::get_binary_dir().map_or_default(|p| p.join("wallp").display().to_string());
 
             let escaped_exe = shell_escape(&exe_path);
             let escaped_data = shell_escape(&data_dir);
@@ -1749,9 +1741,7 @@ done"#
         #[cfg(target_os = "macos")]
         {
             let exe_path = current_exe.display().to_string();
-            let data_dir = AppData::get_data_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let data_dir = AppData::get_data_dir().map_or_default(|p| p.display().to_string());
 
             let escaped_exe = shell_escape(&exe_path);
             let escaped_data = shell_escape(&data_dir);

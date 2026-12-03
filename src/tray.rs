@@ -15,7 +15,7 @@ use tray_icon::{
 const WATCHDOG_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[allow(clippy::too_many_lines)]
-#[must_use]
+#[must_use = "returns the process exit code"]
 pub fn run() -> ExitCode {
     // Single instance check
     let instance = match single_instance::SingleInstance::new("wallp_tray_instance") {
