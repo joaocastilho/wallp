@@ -4,24 +4,27 @@ use crate::manager;
 use crate::selector::{self, Season};
 use anyhow::Result;
 use chrono::DateTime;
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, TextStyle, Vec2,
+};
 use std::sync::{Arc, Mutex};
 
 const GITHUB_URL: &str = "https://github.com/joaocastilho/wallp";
-const RELEASES_URL: &str = "https://github.com/joaocastilho/wallp/releases";
-const ISSUES_URL: &str = "https://github.com/joaocastilho/wallp/issues";
 const UNSPLASH_DEV_URL: &str = "https://unsplash.com/oauth/applications";
 
 const BG_CANVAS: Color32 = Color32::from_rgb(15, 18, 25);
-const BG_CARD: Color32 = Color32::from_rgb(24, 29, 40);
-const BG_ELEVATED: Color32 = Color32::from_rgb(33, 40, 54);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(46, 55, 74);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+const BG_CARD: Color32 = Color32::from_rgb(24, 29, 41);
+const BG_INPUT: Color32 = Color32::from_rgb(17, 21, 32);
+const BG_ELEVATED: Color32 = Color32::from_rgb(34, 41, 58);
+const BG_HOVER: Color32 = Color32::from_rgb(46, 56, 78);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(48, 58, 80);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 246, 252);
+const TEXT_MUTED: Color32 = Color32::from_rgb(176, 188, 208);
 const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(129, 140, 248);
-const SUCCESS: Color32 = Color32::from_rgb(16, 185, 129);
-const DANGER: Color32 = Color32::from_rgb(244, 63, 94);
+const ACCENT_SOFT_BG: Color32 = Color32::from_rgb(33, 38, 66);
+const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153);
+const DANGER: Color32 = Color32::from_rgb(251, 113, 133);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiPage {
@@ -49,9 +52,9 @@ impl UiPage {
 /// Returns an error if the native GUI window fails to initialize.
 pub fn run(page: UiPage) -> Result<()> {
     let (title, size, min_size) = match page {
-        UiPage::Setup => ("Wallp — Settings", [560.0, 700.0], [460.0, 520.0]),
-        UiPage::Info => ("Wallp — Current Wallpaper", [540.0, 580.0], [440.0, 440.0]),
-        UiPage::About => ("About Wallp", [420.0, 400.0], [360.0, 340.0]),
+        UiPage::Setup => ("Wallp - Settings", [640.0, 760.0], [540.0, 560.0]),
+        UiPage::Info => ("Wallp - Current Wallpaper", [600.0, 675.0], [500.0, 560.0]),
+        UiPage::About => ("About Wallp", [440.0, 515.0], [400.0, 490.0]),
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -72,16 +75,101 @@ pub fn run(page: UiPage) -> Result<()> {
         title,
         options,
         Box::new(move |cc| {
+            load_native_font(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            let app: Box<dyn eframe::App> = match page {
+            let inner: Box<dyn eframe::App> = match page {
                 UiPage::Setup => Box::new(SetupApp::new()),
                 UiPage::Info => Box::new(InfoApp::new(cc.egui_ctx.clone())),
                 UiPage::About => Box::new(AboutApp::new(&cc.egui_ctx)),
             };
-            Ok(app)
+            if let Ok(screenshot_path) = std::env::var("WALLP_SCREENSHOT_PATH")
+                && !screenshot_path.is_empty()
+            {
+                let delay_frames = if page == UiPage::Info { 70 } else { 5 };
+                return Ok(Box::new(ScreenshotWrapper {
+                    inner,
+                    path: std::path::PathBuf::from(screenshot_path),
+                    frames: 0,
+                    delay_frames,
+                    requested: false,
+                }));
+            }
+            Ok(inner)
         }),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI window: {e}"))
+}
+
+struct ScreenshotWrapper {
+    inner: Box<dyn eframe::App>,
+    path: std::path::PathBuf,
+    frames: u32,
+    delay_frames: u32,
+    requested: bool,
+}
+
+impl eframe::App for ScreenshotWrapper {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.inner.ui(ui, frame);
+        self.frames += 1;
+        let ctx = ui.ctx().clone();
+        if !self.requested {
+            if self.frames >= self.delay_frames {
+                self.requested = true;
+                let out_path = self.path.clone();
+                let close_ctx = ctx.clone();
+                ctx.request_screenshot(move |img: Arc<egui::ColorImage>| {
+                    let [w, h] = img.resolution();
+                    let mut raw = Vec::with_capacity(w * h * 4);
+                    for p in img.pixels() {
+                        raw.extend_from_slice(&p.to_array());
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
+                        let _ = buf.save(&out_path);
+                    }
+                    close_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+fn load_native_font(ctx: &egui::Context) {
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    ];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "native_sans".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "native_sans".to_owned());
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
 }
 
 fn load_embedded_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
@@ -107,11 +195,12 @@ fn load_app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("wallp_app_icon", color_image, egui::TextureOptions::LINEAR))
 }
 
-fn apply_theme(ctx: &egui::Context) {
+fn build_dark_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
+    visuals.dark_mode = true;
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_CANVAS;
-    visuals.extreme_bg_color = Color32::from_rgb(12, 15, 22);
+    visuals.extreme_bg_color = BG_INPUT;
     visuals.faint_bg_color = BG_CARD;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.hyperlink_color = ACCENT_HOVER;
@@ -119,49 +208,87 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 53, 72);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 53, 72);
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.active.bg_fill = ACCENT;
     visuals.widgets.active.weak_bg_fill = ACCENT;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0, ACCENT_HOVER);
 
-    ctx.set_visuals(visuals);
+    visuals
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let visuals = build_dark_visuals();
+    // Force our dark palette regardless of OS Light/Dark mode so text contrast never breaks
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(egui::Theme::Light, visuals);
 
     let mut style = (*ctx.global_style()).clone();
+    style.text_styles = [
+        (TextStyle::Small, FontId::proportional(13.0)),
+        (TextStyle::Body, FontId::proportional(15.0)),
+        (TextStyle::Button, FontId::proportional(14.5)),
+        (TextStyle::Heading, FontId::proportional(24.0)),
+        (TextStyle::Monospace, FontId::monospace(14.0)),
+    ]
+    .into();
     style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(14.0, 7.0);
-    style.spacing.window_margin = Margin::same(16);
+    style.spacing.button_padding = Vec2::new(14.0, 8.0);
+    style.spacing.slider_width = 220.0;
+    style.spacing.interact_size = Vec2::new(40.0, 32.0);
+    style.spacing.window_margin = Margin::same(18);
     ctx.set_global_style(style);
 }
 
-fn card_frame() -> egui::Frame {
+fn full_width_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let available_w = ui.available_width();
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width((available_w - 34.0).max(200.0));
+            add_contents(ui);
+        });
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(15.0).strong().color(TEXT_PRIMARY));
+    ui.label(RichText::new(title).size(17.0).strong().color(TEXT_PRIMARY));
     if !subtitle.is_empty() {
-        ui.label(RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
+        ui.label(RichText::new(subtitle).size(13.5).color(TEXT_MUTED));
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+}
+
+fn badge_pill(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(ACCENT_SOFT_BG)
+        .stroke(Stroke::new(1.0, ACCENT))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(13.0).strong().color(ACCENT_HOVER));
+        });
 }
 
 fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
@@ -177,25 +304,36 @@ fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response
         Stroke::new(1.0, BORDER_SUBTLE)
     };
     ui.add(
-        egui::Button::new(RichText::new(label).color(text_color).size(13.0))
+        egui::Button::new(RichText::new(label).color(text_color).size(14.0))
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(8)),
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 32.0)),
     )
 }
 
-fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+fn secondary_button(ui: &mut egui::Ui, label: &str, min_width: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(TEXT_PRIMARY).size(14.5))
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(min_width, 36.0)),
+    )
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str, min_width: f32) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(label)
                 .color(Color32::WHITE)
                 .strong()
-                .size(13.5),
+                .size(14.5),
         )
         .fill(ACCENT)
         .stroke(Stroke::new(1.0, ACCENT_HOVER))
         .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(110.0, 34.0)),
+        .min_size(Vec2::new(min_width, 36.0)),
     )
 }
 
@@ -371,27 +509,40 @@ impl SetupApp {
     }
 
     fn render_api_card(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
+        full_width_card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Unsplash API").size(15.0).strong());
+                ui.label(
+                    RichText::new("Unsplash API")
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.hyperlink_to("Get free API key ↗", UNSPLASH_DEV_URL);
+                    ui.hyperlink_to(
+                        RichText::new("Get free API key")
+                            .size(13.5)
+                            .color(ACCENT_HOVER),
+                        UNSPLASH_DEV_URL,
+                    );
                 });
             });
             ui.label(
                 RichText::new("Required to fetch curated high-resolution wallpapers.")
-                    .size(12.0)
+                    .size(13.5)
                     .color(TEXT_MUTED),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.access_key)
-                    .password(!self.show_key)
-                    .hint_text("Paste your Unsplash Access Key")
-                    .desired_width(ui.available_width() - 74.0);
-                ui.add(edit);
+                let input_w = (ui.available_width() - 92.0).max(180.0);
+                ui.add_sized(
+                    [input_w, 34.0],
+                    egui::TextEdit::singleline(&mut self.access_key)
+                        .password(!self.show_key)
+                        .hint_text("Paste your Unsplash Access Key")
+                        .margin(Margin::symmetric(10, 7)),
+                );
                 let toggle_label = if self.show_key { "Hide" } else { "Show" };
-                if ui.button(toggle_label).clicked() {
+                if secondary_button(ui, toggle_label, 76.0).clicked() {
                     self.show_key = !self.show_key;
                 }
             });
@@ -399,34 +550,38 @@ impl SetupApp {
     }
 
     fn render_seasonal_card(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
+        full_width_card(ui, |ui| {
             let detected = Season::current(self.hemisphere);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Seasonal & Mood").size(15.0).strong());
+                ui.label(
+                    RichText::new("Seasonal & Mood")
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("Current season: {detected}"))
-                            .size(12.0)
-                            .color(ACCENT_HOVER),
-                    );
+                    badge_pill(ui, &format!("Season: {detected}"));
                 });
             });
             ui.label(
                 RichText::new("Match wallpapers to your local season and time of day.")
-                    .size(12.0)
+                    .size(13.5)
                     .color(TEXT_MUTED),
             );
             ui.add_space(6.0);
 
             ui.checkbox(
                 &mut self.seasonal_enabled,
-                "Enable seasonal awareness (filters out off-season scenes)",
+                RichText::new("Enable seasonal awareness (filters out off-season scenes)")
+                    .size(14.5)
+                    .color(TEXT_PRIMARY),
             );
 
             if self.seasonal_enabled {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Hemisphere:").color(TEXT_MUTED));
+                    ui.label(RichText::new("Hemisphere").size(14.5).color(TEXT_MUTED));
+                    ui.add_space(4.0);
                     if pill_button(ui, "Northern", self.hemisphere == Hemisphere::North).clicked() {
                         self.hemisphere = Hemisphere::North;
                     }
@@ -435,18 +590,20 @@ impl SetupApp {
                     }
                 });
 
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Seasonal mix:").color(TEXT_MUTED));
+                    ui.label(RichText::new("Seasonal mix").size(14.5).color(TEXT_MUTED));
+                    ui.add_space(4.0);
                     ui.add(
-                        egui::Slider::new(&mut self.seasonal_ratio, 0..=100)
-                            .suffix("% seasonal"),
+                        egui::Slider::new(&mut self.seasonal_ratio, 0..=100).suffix("% seasonal"),
                     );
                 });
             }
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Mood:").color(TEXT_MUTED));
+                ui.label(RichText::new("Mood").size(14.5).color(TEXT_MUTED));
+                ui.add_space(4.0);
                 for (m, label) in [
                     (Mood::Auto, "Auto"),
                     (Mood::Dark, "Dark"),
@@ -462,22 +619,18 @@ impl SetupApp {
                 let resolved = selector::current_resolved_mood(Mood::Auto);
                 ui.label(
                     RichText::new(format!(
-                        "Auto prefers darker wallpapers at night and brighter ones during the day (currently: {resolved})."
+                        "Prefers darker wallpapers at night and brighter ones during the day (currently: {resolved})."
                     ))
-                    .size(11.5)
+                    .size(13.0)
                     .color(TEXT_MUTED),
                 );
             }
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Min resolution:").color(TEXT_MUTED));
-                for (w, label) in [
-                    (0, "Any"),
-                    (1920, "1080p"),
-                    (2560, "1440p"),
-                    (3840, "4K"),
-                ] {
+                ui.label(RichText::new("Min resolution").size(14.5).color(TEXT_MUTED));
+                ui.add_space(4.0);
+                for (w, label) in [(0, "Any"), (1920, "1080p"), (2560, "1440p"), (3840, "4K")] {
                     if pill_button(ui, label, self.min_width == w).clicked() {
                         self.min_width = w;
                     }
@@ -487,7 +640,7 @@ impl SetupApp {
     }
 
     fn render_schedule_card(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
+        full_width_card(ui, |ui| {
             section_title(
                 ui,
                 "Schedule & Storage",
@@ -495,23 +648,26 @@ impl SetupApp {
             );
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Update every:").color(TEXT_MUTED));
+                ui.label(RichText::new("Update every").size(14.5).color(TEXT_MUTED));
+                ui.add_space(4.0);
                 for preset in ["30m", "1h", "6h", "12h", "1d"] {
                     let active = self.interval_input.trim().eq_ignore_ascii_case(preset);
                     if pill_button(ui, preset, active).clicked() {
                         self.interval_input = preset.to_string();
                     }
                 }
-                ui.add(
+                ui.add_sized(
+                    [64.0, 32.0],
                     egui::TextEdit::singleline(&mut self.interval_input)
-                        .desired_width(56.0)
-                        .hint_text("1d"),
+                        .hint_text("1d")
+                        .margin(Margin::symmetric(8, 6)),
                 );
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Keep history:").color(TEXT_MUTED));
+                ui.label(RichText::new("Keep history").size(14.5).color(TEXT_MUTED));
+                ui.add_space(4.0);
                 if pill_button(ui, "Days", self.retention_mode == RetentionMode::Days).clicked() {
                     self.retention_mode = RetentionMode::Days;
                 }
@@ -542,7 +698,7 @@ impl SetupApp {
     }
 
     fn render_collections_card(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
+        full_width_card(ui, |ui| {
             section_title(
                 ui,
                 "Collections",
@@ -551,19 +707,28 @@ impl SetupApp {
 
             ui.horizontal_wrapped(|ui| {
                 for (id, name, checked) in &mut self.selected_defaults {
-                    ui.checkbox(checked, format!("{name} ({id})"));
+                    ui.checkbox(
+                        checked,
+                        RichText::new(format!("{name} ({id})"))
+                            .size(14.5)
+                            .color(TEXT_PRIMARY),
+                    );
                 }
             });
 
             if !self.custom_collections.is_empty() {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let mut to_remove = None;
                 for (idx, (id, label, checked)) in self.custom_collections.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.checkbox(checked, format!("{label} ({id})"));
+                        ui.checkbox(
+                            checked,
+                            RichText::new(format!("{label} ({id})"))
+                                .size(14.5)
+                                .color(TEXT_PRIMARY),
+                        );
                         if ui
-                            .small_button(RichText::new("×").color(DANGER))
-                            .on_hover_text("Remove custom collection")
+                            .small_button(RichText::new("Remove").color(DANGER).size(13.0))
                             .clicked()
                         {
                             to_remove = Some(idx);
@@ -575,19 +740,21 @@ impl SetupApp {
                 }
             }
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add(
+                ui.add_sized(
+                    [150.0, 32.0],
                     egui::TextEdit::singleline(&mut self.new_custom_id)
                         .hint_text("Collection ID")
-                        .desired_width(130.0),
+                        .margin(Margin::symmetric(8, 6)),
                 );
-                ui.add(
+                ui.add_sized(
+                    [200.0, 32.0],
                     egui::TextEdit::singleline(&mut self.new_custom_label)
                         .hint_text("Label (optional)")
-                        .desired_width(170.0),
+                        .margin(Margin::symmetric(8, 6)),
                 );
-                if ui.button("+ Add").clicked() {
+                if secondary_button(ui, "+ Add", 76.0).clicked() {
                     let id = self.new_custom_id.trim().to_string();
                     if !id.is_empty()
                         && !self.custom_collections.iter().any(|(cid, _, _)| cid == &id)
@@ -607,17 +774,21 @@ impl SetupApp {
     }
 
     fn render_system_card(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
+        full_width_card(ui, |ui| {
             section_title(ui, "System", "Desktop integration preferences.");
             ui.checkbox(
                 &mut self.autostart_enabled,
-                "Launch Wallp automatically on login",
+                RichText::new("Launch Wallp automatically on login")
+                    .size(14.5)
+                    .color(TEXT_PRIMARY),
             );
             #[cfg(target_os = "windows")]
             {
                 ui.checkbox(
                     &mut self.lockscreen_enabled,
-                    "Sync desktop wallpaper to Windows LockScreen",
+                    RichText::new("Sync desktop wallpaper to Windows LockScreen")
+                        .size(14.5)
+                        .color(TEXT_PRIMARY),
                 );
             }
         });
@@ -633,28 +804,20 @@ impl eframe::App for SetupApp {
                 egui::Frame::new()
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(16, 12)),
+                    .inner_margin(Margin::symmetric(20, 14)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some((ok, msg)) = &self.status {
                         let color = if *ok { SUCCESS } else { DANGER };
-                        let prefix = if *ok { "✓ " } else { "⚠ " };
-                        ui.label(
-                            RichText::new(format!("{prefix}{msg}"))
-                                .color(color)
-                                .size(12.5),
-                        );
+                        ui.label(RichText::new(msg).color(color).size(14.0).strong());
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, "Save Settings").clicked() {
+                        if primary_button(ui, "Save Settings", 136.0).clicked() {
                             self.save();
                         }
-                        if ui
-                            .add(egui::Button::new("Close").min_size(Vec2::new(80.0, 34.0)))
-                            .clicked()
-                        {
+                        if secondary_button(ui, "Close", 88.0).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
@@ -665,32 +828,37 @@ impl eframe::App for SetupApp {
             .frame(
                 egui::Frame::new()
                     .fill(BG_CANVAS)
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::same(20)),
             )
             .show(ui, |ui| {
-                ui.label(RichText::new("Wallp Settings").size(22.0).strong());
+                ui.label(
+                    RichText::new("Wallp Settings")
+                        .size(24.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.label(
                     RichText::new(
                         "Configure your wallpaper preferences, seasonal matching, and schedule.",
                     )
-                    .size(12.5)
+                    .size(14.0)
                     .color(TEXT_MUTED),
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.render_api_card(ui);
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         self.render_seasonal_card(ui);
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         self.render_schedule_card(ui);
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         self.render_collections_card(ui);
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         self.render_system_card(ui);
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                     });
             });
     }
@@ -780,7 +948,9 @@ impl InfoApp {
             let Ok(img) = image::open(&path) else {
                 return;
             };
-            let resized = img.thumbnail(960, 540).into_rgba8();
+            let resized = img
+                .resize(1120, 630, image::imageops::FilterType::Triangle)
+                .into_rgba8();
             let (w, h) = resized.dimensions();
             let color_image = egui::ColorImage::from_rgba_unmultiplied(
                 [w as usize, h as usize],
@@ -836,7 +1006,6 @@ impl eframe::App for InfoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Pull any completed background work
         let (busy, status_error, should_reload, preview) =
             self.shared
                 .lock()
@@ -864,41 +1033,83 @@ impl eframe::App for InfoApp {
             ));
         }
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(16)))
+        egui::Panel::bottom("info_footer")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(20, 14)),
+            )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Current Wallpaper").size(20.0).strong());
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if secondary_button(ui, "< Previous", 104.0).clicked() {
+                            self.trigger_action(manager::prev);
+                        }
+                        if secondary_button(ui, "Next >", 88.0).clicked() {
+                            self.trigger_action(manager::next);
+                        }
+                        if primary_button(ui, "New Wallpaper", 136.0).clicked() {
+                            self.trigger_action(manager::new);
+                        }
+                    });
+
+                    if busy {
+                        ui.spinner();
+                        ui.label(RichText::new("Updating...").color(TEXT_MUTED).size(13.5));
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} · {} mood", self.season, self.mood))
-                                .size(12.0)
-                                .color(ACCENT_HOVER),
-                        );
+                        if secondary_button(ui, "Close", 84.0).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     });
                 });
-                ui.add_space(10.0);
+            });
 
-                // Preview frame
-                let preview_width = ui.available_width();
-                let preview_height = (preview_width * 9.0 / 16.0).min(270.0);
-                card_frame()
-                    .inner_margin(Margin::same(6))
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(20)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Current Wallpaper")
+                            .size(23.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        badge_pill(ui, &format!("{}  |  {} mood", self.season, self.mood));
+                    });
+                });
+                ui.add_space(12.0);
+
+                // Preview frame (full width, centered image for any aspect ratio)
+                let preview_w = ui.available_width();
+                let inner_w = (preview_w - 18.0).max(200.0);
+                let preview_h = (inner_w * 9.0 / 16.0).min(300.0);
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
+                        ui.set_width(inner_w);
                         if let Some(tex) = &self.texture {
-                            ui.add(
-                                egui::Image::new(tex)
-                                    .fit_to_exact_size(Vec2::new(preview_width - 14.0, preview_height))
-                                    .corner_radius(CornerRadius::same(8)),
-                            );
+                            ui.vertical_centered(|ui| {
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .max_size(Vec2::new(inner_w, preview_h))
+                                        .corner_radius(CornerRadius::same(8)),
+                                );
+                            });
                         } else {
                             let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(preview_width - 14.0, preview_height),
+                                Vec2::new(inner_w, preview_h),
                                 egui::Sense::hover(),
                             );
                             ui.painter().rect_filled(rect, 8.0, BG_ELEVATED);
                             let msg = if self.wallpaper.is_some() {
-                                "Loading preview…"
+                                "Loading preview..."
                             } else {
                                 "No wallpaper applied yet"
                             };
@@ -906,29 +1117,29 @@ impl eframe::App for InfoApp {
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 msg,
-                                egui::FontId::proportional(14.0),
+                                FontId::proportional(15.0),
                                 TEXT_MUTED,
                             );
                         }
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
-                // Metadata card
-                card_frame().show(ui, |ui| {
+                // Metadata card (full width)
+                full_width_card(ui, |ui| {
                     if let Some(w) = &self.wallpaper {
                         let title = w
                             .title
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or("Untitled Wallpaper");
-                        ui.label(RichText::new(title).size(16.0).strong());
-                        ui.add_space(2.0);
+                        ui.label(RichText::new(title).size(19.0).strong().color(TEXT_PRIMARY));
+                        ui.add_space(4.0);
 
                         if let Some(author) = &w.author {
                             ui.label(
                                 RichText::new(format!("Photo by {author} on Unsplash"))
-                                    .size(13.0)
+                                    .size(14.5)
                                     .color(TEXT_MUTED),
                             );
                         }
@@ -939,17 +1150,18 @@ impl eframe::App for InfoApp {
                         );
                         ui.label(
                             RichText::new(format!("Applied: {applied_fmt}"))
-                                .size(12.0)
+                                .size(13.5)
                                 .color(TEXT_MUTED),
                         );
 
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if let Some(url) = &w.url {
-                                ui.hyperlink_to("View on Unsplash ↗", url);
+                            if let Some(url) = &w.url
+                                && secondary_button(ui, "View on Unsplash", 148.0).clicked()
+                            {
+                                let _ = open::that(url);
                             }
-                            ui.add_space(12.0);
-                            if ui.button("Open Wallpapers Folder").clicked()
+                            if secondary_button(ui, "Open Wallpapers Folder", 180.0).clicked()
                                 && let Ok(data_dir) = AppData::get_data_dir()
                             {
                                 let _ = open::that(data_dir.join("wallpapers"));
@@ -957,44 +1169,19 @@ impl eframe::App for InfoApp {
                         });
                     } else {
                         ui.label(
-                            RichText::new("No wallpaper in history yet. Click New Wallpaper below to fetch one.")
-                                .color(TEXT_MUTED),
+                            RichText::new(
+                                "No wallpaper in history yet. Click New Wallpaper below to fetch one.",
+                            )
+                            .size(14.5)
+                            .color(TEXT_MUTED),
                         );
                     }
                 });
 
-                ui.add_space(12.0);
-
                 if let Some(err) = status_error {
-                    ui.label(RichText::new(format!("⚠ {err}")).color(DANGER).size(12.5));
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err).color(DANGER).size(13.5));
                 }
-
-                // Controls bar
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if ui.button("◀ Previous").clicked() {
-                            self.trigger_action(manager::prev);
-                        }
-                        if ui.button("Next ▶").clicked() {
-                            self.trigger_action(manager::next);
-                        }
-                        if primary_button(ui, "New Wallpaper").clicked() {
-                            self.trigger_action(manager::new);
-                        }
-                    });
-
-                    if busy {
-                        ui.spinner();
-                        ui.label(RichText::new("Updating…").color(TEXT_MUTED).size(12.5));
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                });
             });
     }
 }
@@ -1020,81 +1207,71 @@ impl eframe::App for AboutApp {
         let ctx = ui.ctx().clone();
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(22)))
+            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(28)))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     if let Some(tex) = &self.icon_texture {
                         ui.add(
                             egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(72.0))
-                                .corner_radius(CornerRadius::same(16)),
+                                .fit_to_exact_size(Vec2::splat(76.0))
+                                .corner_radius(CornerRadius::same(18)),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(14.0);
                     }
 
-                    ui.label(RichText::new("Wallp").size(26.0).strong());
-                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Wallp")
+                            .size(28.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(8.0);
 
-                    egui::Frame::new()
-                        .fill(BG_ELEVATED)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                                    .size(12.5)
-                                    .color(ACCENT_HOVER)
-                                    .strong(),
-                            );
-                        });
+                    // Tight centered version pill
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                                .size(13.5)
+                                .strong()
+                                .color(ACCENT_HOVER),
+                        )
+                        .fill(ACCENT_SOFT_BG)
+                        .stroke(Stroke::new(1.0, ACCENT))
+                        .corner_radius(CornerRadius::same(14))
+                        .sense(egui::Sense::hover()),
+                    );
 
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.label(
                         RichText::new(
                             "A lightweight, seasonally aware desktop wallpaper manager powered by Unsplash.",
                         )
-                        .size(13.0)
+                        .size(15.0)
                         .color(TEXT_MUTED),
                     );
 
                     ui.add_space(16.0);
 
-                    card_frame().show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.hyperlink_to(
-                                RichText::new("GitHub Repository ↗").size(14.0).strong(),
-                                GITHUB_URL,
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(56.0);
-                                ui.hyperlink_to("Releases ↗", RELEASES_URL);
-                                ui.label(RichText::new("·").color(TEXT_MUTED));
-                                ui.hyperlink_to("Report an Issue ↗", ISSUES_URL);
-                            });
-                        });
-                    });
+                    if primary_button(ui, "Open on GitHub", 210.0).clicked() {
+                        let _ = open::that(GITHUB_URL);
+                    }
 
-                    ui.add_space(14.0);
+                    ui.add_space(16.0);
                     ui.label(
-                        RichText::new(format!("Built: {}", env!("BUILD_DATETIME")))
-                            .size(11.5)
+                        RichText::new(format!("Built {}", env!("BUILD_DATETIME")))
+                            .size(13.0)
                             .color(TEXT_MUTED),
                     );
                     ui.label(
-                        RichText::new("MIT License · Created by Joao Castilho")
-                            .size(11.5)
+                        RichText::new("MIT License  |  Joao Castilho")
+                            .size(13.0)
                             .color(TEXT_MUTED),
                     );
 
-                    ui.add_space(14.0);
-                    if ui
-                        .add(egui::Button::new("Close").min_size(Vec2::new(100.0, 32.0)))
-                        .clicked()
-                    {
+                    ui.add_space(16.0);
+                    if secondary_button(ui, "Close", 120.0).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
