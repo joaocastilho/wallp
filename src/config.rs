@@ -225,13 +225,34 @@ impl AppData {
     /// Returns an error if the config directory cannot be created, serialized, or written.
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::get_config_path()?;
+        self.save_to(&path)
+    }
+
+    /// Atomically write configuration to a specific path via a sibling temporary file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parent directory cannot be created, serialized, or written.
+    pub fn save_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let dir = path.parent().context("Config path has no parent")?;
 
         fs::create_dir_all(dir).context("Failed to create config directory")?;
 
         let content = serde_json::to_string_pretty(self).context("Failed to serialize config")?;
 
-        fs::write(&path, content).context("Failed to write wallp.json")?;
+        let tmp_name = format!("wallp.json.tmp.{}", std::process::id());
+        let tmp_path = dir.join(tmp_name);
+
+        fs::write(&tmp_path, &content).context("Failed to write temporary config file")?;
+
+        if let Err(rename_err) = fs::rename(&tmp_path, path) {
+            // Fallback for filesystems where rename over an existing file is not supported
+            let write_res = fs::write(path, &content);
+            let _ = fs::remove_file(&tmp_path);
+            write_res.with_context(|| {
+                format!("Failed to write wallp.json after rename failed: {rename_err}")
+            })?;
+        }
 
         Ok(())
     }
@@ -299,8 +320,12 @@ impl AppData {
             });
         }
 
-        // Adjust current_history_index if it's now out of bounds
-        if self.state.current_history_index >= self.history.len() {
+        // Re-sync current_history_index with current_wallpaper_id if possible
+        if let Some(current_id) = &self.state.current_wallpaper_id
+            && let Some(pos) = self.history.iter().position(|w| &w.id == current_id)
+        {
+            self.state.current_history_index = pos;
+        } else if self.state.current_history_index >= self.history.len() {
             self.state.current_history_index = self.history.len().saturating_sub(1);
         }
 
@@ -473,6 +498,69 @@ mod tests {
 
         assert!(!wallpapers_dir.join("old.jpg").exists());
         assert!(wallpapers_dir.join("recent.jpg").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_save_to_atomic_roundtrip() -> anyhow::Result<()> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let config_path = temp_dir.path().join("wallp.json");
+
+        let mut app_data = AppData::default();
+        app_data.config.unsplash_access_key = "secret_key_1234".to_string();
+        app_data.save_to(&config_path)?;
+        // Overwrite existing file atomically
+        app_data.config.interval_minutes = 60;
+        app_data.save_to(&config_path)?;
+
+        let loaded: AppData = serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+        assert_eq!(loaded.config.interval_minutes, 60);
+        assert_eq!(loaded.config.unsplash_access_key, "secret_key_1234");
+        Ok(())
+    }
+
+    #[test]
+    fn test_cleanup_resyncs_current_history_index() -> anyhow::Result<()> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let wallpapers_dir = temp_dir.path().join("wallpapers");
+        std::fs::create_dir_all(&wallpapers_dir)?;
+
+        let mut app_data = AppData::default();
+        app_data.config.retention_days = Some(3);
+
+        let now = chrono::Utc::now();
+        let old_time = (now - chrono::Duration::days(10)).to_rfc3339();
+        let recent_time = (now - chrono::Duration::days(1)).to_rfc3339();
+
+        for (id, applied_at) in [
+            ("old1", &old_time),
+            ("old2", &old_time),
+            ("current", &recent_time),
+            ("newer", &recent_time),
+        ] {
+            let filename = format!("{id}.jpg");
+            std::fs::write(wallpapers_dir.join(&filename), "data")?;
+            app_data.history.push(Wallpaper {
+                id: id.to_string(),
+                filename,
+                applied_at: applied_at.clone(),
+                title: None,
+                author: None,
+                url: None,
+            });
+        }
+
+        app_data.state.current_history_index = 2;
+        app_data.state.current_wallpaper_id = Some("current".to_string());
+
+        let removed = app_data.cleanup_old_wallpapers_in(temp_dir.path());
+        assert_eq!(removed, 2);
+        assert_eq!(app_data.history.len(), 2);
+        assert_eq!(app_data.state.current_history_index, 0);
+        assert_eq!(
+            app_data.history[app_data.state.current_history_index].id,
+            "current"
+        );
         Ok(())
     }
 }

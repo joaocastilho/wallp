@@ -164,73 +164,36 @@ pub fn run() -> ExitCode {
                     } else if event.id == item_dislike.id() {
                         spawn_oneshot(manager::dislike);
                     } else if event.id == item_info.id() {
-                        static INFO_TERMINAL_OPEN: std::sync::OnceLock<()> =
-                            std::sync::OnceLock::new();
-                        if INFO_TERMINAL_OPEN.get().is_none() {
-                            INFO_TERMINAL_OPEN.get_or_init(|| {});
-                            if let Ok(exe) = std::env::current_exe() {
-                                #[cfg(target_os = "windows")]
-                                {
-                                    std::process::Command::new("cmd")
-                                        .args([
-                                            "/c",
-                                            "start",
-                                            "cmd",
-                                            "/k",
-                                            &exe.display().to_string(),
-                                            "info",
-                                        ])
-                                        .spawn()
-                                        .ok();
-                                }
-                                #[cfg(target_os = "linux")]
-                                {
-                                    let terminals = [
-                                        "gnome-terminal",
-                                        "konsole",
-                                        "xfce4-terminal",
-                                        "xterm",
-                                        "x-terminal-emulator",
-                                    ];
-                                    let exe_str = exe.display().to_string();
-                                    for terminal in terminals {
-                                        if std::process::Command::new(terminal)
-                                            .args(["-e", &exe_str, "info"])
-                                            .spawn()
-                                            .is_ok()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                                #[cfg(target_os = "macos")]
-                                {
-                                    let exe_str = exe.display().to_string();
-                                    let terminals = ["iTerm", "Terminal"];
-                                    for terminal in terminals {
-                                        if std::process::Command::new("osascript")
-                                            .args([
-                                                "-e",
-                                                &format!(
-                                                    "tell app \"{terminal}\" to do script \"{exe_str} info\""
-                                                ),
-                                            ])
-                                            .spawn()
-                                            .is_ok()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                        static INFO_TERMINAL_OPEN: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if INFO_TERMINAL_OPEN
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            spawn_guarded_child(&INFO_TERMINAL_OPEN, spawn_info_terminal);
                         }
                     } else if event.id == item_setup.id() {
-                        static SETUP_RUNNING: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-                        if SETUP_RUNNING.get().is_none() {
-                            SETUP_RUNNING.get_or_init(|| {});
-                            if let Ok(exe) = std::env::current_exe() {
-                                let _ = std::process::Command::new(exe).arg("setup").spawn();
-                            }
+                        static SETUP_RUNNING: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if SETUP_RUNNING
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            spawn_guarded_child(&SETUP_RUNNING, || {
+                                std::env::current_exe().ok().and_then(|exe| {
+                                    std::process::Command::new(exe).arg("setup").spawn().ok()
+                                })
+                            });
                         }
                     } else if event.id == item_folder.id() {
                         if let Ok(data_dir) = AppData::get_data_dir() {
@@ -323,6 +286,68 @@ fn check_autostart_status() -> bool {
     };
 
     auto.is_enabled().unwrap_or(false)
+}
+
+fn spawn_guarded_child<F>(flag: &'static std::sync::atomic::AtomicBool, spawner: F)
+where
+    F: FnOnce() -> Option<std::process::Child> + Send + 'static,
+{
+    if let Some(mut child) = spawner() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        });
+    } else {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn spawn_info_terminal() -> Option<std::process::Child> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_str = exe.display().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "/wait", "cmd", "/k", &exe_str, "info"])
+            .spawn()
+            .ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let terminals = [
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "xterm",
+            "x-terminal-emulator",
+        ];
+        for terminal in terminals {
+            if let Ok(child) = std::process::Command::new(terminal)
+                .args(["-e", &exe_str, "info"])
+                .spawn()
+            {
+                return Some(child);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let terminals = ["iTerm", "Terminal"];
+        for terminal in terminals {
+            if let Ok(child) = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    &format!("tell app \"{terminal}\" to do script \"{exe_str} info\""),
+                ])
+                .spawn()
+            {
+                return Some(child);
+            }
+        }
+        None
+    }
 }
 
 fn spawn_oneshot<F, Fut>(f: F)

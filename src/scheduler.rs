@@ -16,7 +16,7 @@ pub async fn start_background_task() {
 }
 
 async fn check_and_run() -> anyhow::Result<()> {
-    let app_data = AppData::load()?;
+    let mut app_data = AppData::load()?;
 
     if !app_data.state.is_running {
         return Ok(());
@@ -30,12 +30,10 @@ async fn check_and_run() -> anyhow::Result<()> {
         Ok(dt) => dt.with_timezone(&chrono::Utc),
         Err(e) => {
             tracing::warn!("Invalid next_run_at in config: {e}. Resetting schedule.");
-            if let Ok(mut app_data) = AppData::load() {
-                let next_run = Utc::now()
-                    + chrono::Duration::minutes(app_data.config.interval_minutes.cast_signed());
-                app_data.state.next_run_at = next_run.to_rfc3339();
-                let _ = app_data.save();
-            }
+            let next_run = Utc::now()
+                + chrono::Duration::minutes(app_data.config.interval_minutes.cast_signed());
+            app_data.state.next_run_at = next_run.to_rfc3339();
+            let _ = app_data.save();
             return Ok(());
         }
     };

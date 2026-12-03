@@ -208,7 +208,7 @@ fn parse_interval(input: &str) -> Result<u64, String> {
         return Ok(minutes);
     }
     let last_char = input.chars().last().ok_or("Empty input")?;
-    let number_part = &input[..input.len() - 1];
+    let number_part = &input[..input.len() - last_char.len_utf8()];
     let value: u64 = number_part.parse().map_err(|_| "Invalid number")?;
     match last_char {
         'd' => Ok(value * 24 * 60),
@@ -216,6 +216,18 @@ fn parse_interval(input: &str) -> Result<u64, String> {
         'm' => Ok(value),
         _ => Err("Use: d (days), h (hours), m (minutes)".to_string()),
     }
+}
+
+fn mask_api_key(key: &str) -> String {
+    if key.is_empty() {
+        return "Not set".to_string();
+    }
+    let char_count = key.chars().count();
+    if char_count <= 4 {
+        return "****".to_string();
+    }
+    let suffix: String = key.chars().skip(char_count - 4).collect();
+    format!("****{suffix}")
 }
 
 fn format_interval_for_display(minutes: u64) -> String {
@@ -452,10 +464,15 @@ pub fn setup_wizard() -> Result<()> {
     }
 
     // Retention prompt
+    let default_retention = app_data
+        .config
+        .retention_days
+        .map_or_else(String::new, |d| d.to_string());
     let retention_days: Option<u64> = loop {
         let input: String = Input::new()
             .with_prompt("Keep wallpapers for how many days? (leave empty for forever, 0 to delete immediately)")
-            .default("7".to_string())
+            .default(default_retention.clone())
+            .allow_empty(true)
             .interact()
             .context("Failed to get retention days")?;
 
@@ -1087,9 +1104,6 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
                 let max_more = 10;
 
                 loop {
-                    let data = AppData::load()?;
-                    let history_len = data.history.len();
-
                     if shown >= history_len {
                         break;
                     }
@@ -1204,10 +1218,11 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
                     break;
                 }
 
-                let prompt = "'m' for more, 'q' to quit:";
-
-                print!("Enter {prompt} ");
-                let input: String = Input::new().interact().context("Failed to get input")?;
+                let prompt = "Enter 'm' for more, 'q' to quit";
+                let input: String = Input::new()
+                    .with_prompt(prompt)
+                    .interact()
+                    .context("Failed to get input")?;
 
                 if input.eq_ignore_ascii_case("q") {
                     break;
@@ -1223,14 +1238,7 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
             let config = &data.config;
 
             // Format API key (masked)
-            let api_key = if config.unsplash_access_key.is_empty() {
-                "Not set".to_string()
-            } else {
-                format!(
-                    "****{}",
-                    &config.unsplash_access_key[config.unsplash_access_key.len() - 4..]
-                )
-            };
+            let api_key = mask_api_key(&config.unsplash_access_key);
 
             // Build collections list with descriptions
             let default_collections = get_default_collections_info();
@@ -2139,5 +2147,20 @@ export EDITOR=vim"#;
         assert_eq!(name, "wallp.exe");
         #[cfg(not(target_os = "windows"))]
         assert_eq!(name, "wallp");
+    }
+
+    #[test]
+    fn test_mask_api_key_edge_cases() {
+        assert_eq!(mask_api_key(""), "Not set");
+        assert_eq!(mask_api_key("ab"), "****");
+        assert_eq!(mask_api_key("abcd"), "****");
+        assert_eq!(mask_api_key("12345678"), "****5678");
+        assert_eq!(mask_api_key("ééééé"), "****éééé");
+    }
+
+    #[test]
+    fn test_parse_interval_multibyte_utf8_no_panic() {
+        assert!(parse_interval("1é").is_err());
+        assert!(parse_interval("🔥").is_err());
     }
 }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,7 +148,7 @@ impl UnsplashClient {
     /// # Errors
     ///
     /// Returns an error if the image fails to download or fails to save to the filesystem.
-    pub async fn download_image(&self, url: &str, path: &PathBuf) -> Result<()> {
+    pub async fn download_image(&self, url: &str, path: &Path) -> Result<()> {
         let response = self
             .client
             .get(url)
@@ -179,13 +179,29 @@ impl UnsplashClient {
                 .context("Failed to create wallpaper directory")?;
         }
 
-        let mut file = tokio::fs::File::create(path)
-            .await
-            .context("Failed to create image file")?;
+        // Write to a sibling temporary file first so partial writes never leave corrupt images
+        let tmp_path = path.with_extension("jpg.tmp");
+        let write_result = async {
+            let mut file = tokio::fs::File::create(&tmp_path)
+                .await
+                .context("Failed to create temporary image file")?;
+            file.write_all(&bytes)
+                .await
+                .context("Failed to write image to file")?;
+            file.flush().await.context("Failed to flush image file")?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
 
-        file.write_all(&bytes)
-            .await
-            .context("Failed to write image to file")?;
+        if let Err(e) = write_result {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e);
+        }
+
+        if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e).context("Failed to move downloaded image into place");
+        }
 
         Ok(())
     }

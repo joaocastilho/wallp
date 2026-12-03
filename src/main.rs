@@ -49,7 +49,9 @@ const ASCII_ART: &str = concat!(
                                 ██ |      
                                 \__|      
 
-  wallp v1.3.0
+  wallp v"#,
+    env!("CARGO_PKG_VERSION"),
+    r#"
   Built: "#,
     env!("BUILD_DATETIME"),
     r#"

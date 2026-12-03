@@ -91,15 +91,21 @@ pub async fn dislike() -> Result<()> {
 #[allow(clippy::missing_errors_doc)]
 pub async fn next() -> Result<()> {
     let mut app_data = AppData::load()?;
+    if !app_data.history.is_empty() {
+        app_data.state.current_history_index = app_data
+            .state
+            .current_history_index
+            .min(app_data.history.len() - 1);
+    }
 
     while app_data.state.current_history_index < app_data.history.len().saturating_sub(1) {
         let target_index = app_data.state.current_history_index + 1;
-        let wallpaper = &app_data.history[target_index];
+        let wallpaper = app_data.history[target_index].clone();
 
-        match set_wallpaper_from_history(wallpaper).await {
+        match set_wallpaper_from_history(&app_data, &wallpaper).await {
             Ok(()) => {
                 app_data.state.current_history_index = target_index;
-                app_data.state.current_wallpaper_id = Some(wallpaper.id.clone());
+                app_data.state.current_wallpaper_id = Some(wallpaper.id);
 
                 #[allow(clippy::cast_possible_wrap)]
                 let next_run =
@@ -125,15 +131,21 @@ pub async fn next() -> Result<()> {
 #[allow(clippy::missing_errors_doc)]
 pub async fn prev() -> Result<()> {
     let mut app_data = AppData::load()?;
+    if !app_data.history.is_empty() {
+        app_data.state.current_history_index = app_data
+            .state
+            .current_history_index
+            .min(app_data.history.len() - 1);
+    }
 
     while app_data.state.current_history_index > 0 {
         let prev_index = app_data.state.current_history_index - 1;
-        let wallpaper = &app_data.history[prev_index];
+        let wallpaper = app_data.history[prev_index].clone();
 
-        match set_wallpaper_from_history(wallpaper).await {
+        match set_wallpaper_from_history(&app_data, &wallpaper).await {
             Ok(()) => {
                 app_data.state.current_history_index = prev_index;
-                app_data.state.current_wallpaper_id = Some(wallpaper.id.clone());
+                app_data.state.current_wallpaper_id = Some(wallpaper.id);
 
                 #[allow(clippy::cast_possible_wrap)]
                 let next_run =
@@ -170,8 +182,8 @@ pub async fn set_by_index(index: usize) -> Result<()> {
         anyhow::bail!("Invalid index {} (max is {})", index, history_len - 1);
     }
 
-    let wallpaper = &app_data.history[actual_index];
-    if let Err(e) = set_wallpaper_from_history(wallpaper).await {
+    let wallpaper = app_data.history[actual_index].clone();
+    if let Err(e) = set_wallpaper_from_history(&app_data, &wallpaper).await {
         eprintln!("Warning: Failed to set wallpaper by index: {e}. Removing from history.");
         app_data.history.remove(actual_index);
 
@@ -185,7 +197,7 @@ pub async fn set_by_index(index: usize) -> Result<()> {
     }
 
     app_data.state.current_history_index = actual_index;
-    app_data.state.current_wallpaper_id = Some(wallpaper.id.clone());
+    app_data.state.current_wallpaper_id = Some(wallpaper.id);
 
     #[allow(clippy::cast_possible_wrap)]
     let next_run = Utc::now() + chrono::Duration::minutes(app_data.config.interval_minutes as i64);
@@ -196,7 +208,7 @@ pub async fn set_by_index(index: usize) -> Result<()> {
     Ok(())
 }
 
-async fn set_wallpaper_from_history(wallpaper: &Wallpaper) -> Result<()> {
+async fn set_wallpaper_from_history(app_data: &AppData, wallpaper: &Wallpaper) -> Result<()> {
     let data_dir = AppData::get_data_dir()?;
     let path = data_dir.join("wallpapers").join(&wallpaper.filename);
 
@@ -210,8 +222,7 @@ async fn set_wallpaper_from_history(wallpaper: &Wallpaper) -> Result<()> {
         None => return Err(anyhow::anyhow!("Wallpaper path contains invalid UTF-8")),
     }
 
-    let app_data = AppData::load()?;
-    set_lockscreen_from_file(&app_data, &path).await?;
+    set_lockscreen_from_file(app_data, &path).await?;
 
     Ok(())
 }
