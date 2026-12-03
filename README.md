@@ -20,13 +20,13 @@ Wallp is a fast, minimal CLI and System Tray application built in **Rust** that 
 
 | Feature | Description |
 |---------|-------------|
+| 🖥️ **Native GUI Windows** | Clean cross-platform **Settings**, **Wallpaper Info** (with live preview & quick controls), and **About** windows accessible from the system tray |
 | ❄️ **Seasonal Awareness** | Hemisphere-aware seasonal queries (Winter, Spring, Summer, Autumn) with off-season keyword filtering (e.g., no tropical beaches in winter) |
 | 🌗 **Time-of-Day & Mood Matching** | Automatically prefers darker, low-glare wallpapers at night and brighter ones during the day (`auto`, `dark`, `bright`, `any`) |
 | 🎯 **Smart Batch Scoring** | Fetches a candidate batch in a single API call and scores by resolution, 16:9 widescreen aspect ratio, luminance, likes, and seasonal fit |
-| 👎 **Dislike & Blocklist** | Permanently block wallpapers you don't like from the CLI (`wallp dislike`) or tray menu (**Dislike & Skip**) and avoid history duplicates |
 | ⚖️ **Balanced Variety** | Configurable seasonal-to-evergreen ratio (default 70% seasonal / 30% your collections) |
 | ⚡ **Optimized Downloads** | Uses Unsplash Imgix sizing (`w=3840&q=85&fm=jpg`) for sharp 4K wallpapers without bloated raw files |
-| 🎛️ **System Tray** | Control wallpapers, pause scheduling, or dislike/skip directly from your taskbar |
+| 🎛️ **System Tray** | Control wallpapers, pause scheduling, or open Settings/Info/About directly from your taskbar |
 | ⏪ **Smart History** | Navigate backward and forward through previous wallpapers with session persistence |
 | 🔒 **LockScreen Sync** | Optionally sync desktop wallpaper to the Windows lock screen (Windows only) |
 | 🚀 **Auto-Start & Single Binary** | Zero runtime dependencies, native Windows/macOS/Linux support, silent launch on login |
@@ -87,8 +87,8 @@ If Wallp is already running in your system tray:
 | `wallp new` | Fetch and set a new smart-selected wallpaper | `wallp new` |
 | `wallp next` | Advance to the next wallpaper in history (or fetch a new one) | `wallp next` |
 | `wallp prev` | Go back to the previous wallpaper | `wallp prev` |
-| `wallp dislike` | Block the current wallpaper permanently and fetch a new one | `wallp dislike` |
 | `wallp info` | Show title, author, and Unsplash link for the current wallpaper | `wallp info` |
+| `wallp ui <page>` | Open the native GUI window (`setup`, `info`, or `about`) | `wallp ui setup` |
 | `wallp set [index]` | Set a wallpaper from history (`0` is most recent) | `wallp set 2` |
 | `wallp status` | Show scheduler status, next/last run, and current wallpaper | `wallp status` |
 | `wallp list` | List recent wallpaper history | `wallp list` |
@@ -124,13 +124,13 @@ Right-click the Wallp icon in your system tray:
 | **New Wallpaper** | Fetch and apply a new wallpaper |
 | **Next** | Navigate forward in history (or fetch new) |
 | **Previous** | Navigate backward in history |
-| **Dislike & Skip** | Permanently block the current wallpaper and fetch a replacement |
-| **Info** | Open a terminal showing current wallpaper details |
+| **Info** | Open the native **Current Wallpaper** window with live preview & controls |
 | **Pause Scheduler** | Toggle automatic background cycling |
 | **Open Folder** | Open the downloaded wallpapers folder |
 | **Open Config** | Open `wallp.json` in your default editor |
-| **Setup** | Re-run the interactive setup wizard |
+| **Setup** | Open the native **Wallp Settings** configuration window |
 | **Run at Startup** | Toggle automatic launch on login |
+| **About** | Open the **About Wallp** window with version and GitHub links |
 | **Quit** | Exit the background tray app |
 
 ---

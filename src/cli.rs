@@ -57,8 +57,6 @@ pub enum Commands {
     Next,
     /// go back to previous wallpaper
     Prev,
-    /// dislike current wallpaper, block it, and fetch a new one
-    Dislike,
     /// show current wallpaper details
     Info,
     /// set wallpaper by number from history (shows list if no number provided)
@@ -104,17 +102,24 @@ pub enum Commands {
     },
     /// remove wallp and all data
     Uninstall,
+    /// open a native GUI window ("setup", "info", or "about")
+    Ui {
+        /// window to open: "setup", "info", or "about"
+        page: String,
+    },
 }
 
 impl Commands {
     #[must_use]
     pub const fn group_index(&self) -> usize {
         match self {
-            Self::New | Self::Next | Self::Prev | Self::Dislike | Self::Info | Self::Set { .. } => {
-                0
-            }
+            Self::New | Self::Next | Self::Prev | Self::Info | Self::Set { .. } => 0,
             Self::Status | Self::List | Self::Settings | Self::Folder | Self::Config => 1,
-            Self::Setup | Self::Seasonal { .. } | Self::Uninstall | Self::Lockscreen { .. } => 2,
+            Self::Setup
+            | Self::Seasonal { .. }
+            | Self::Uninstall
+            | Self::Lockscreen { .. }
+            | Self::Ui { .. } => 2,
         }
     }
 
@@ -131,7 +136,6 @@ impl Commands {
                 let variant = match name.as_str() {
                     "next" => Self::Next,
                     "prev" => Self::Prev,
-                    "dislike" => Self::Dislike,
                     "info" => Self::Info,
                     "set" => Self::Set { index: None },
                     "status" => Self::Status,
@@ -151,6 +155,9 @@ impl Commands {
                         collections: None,
                     },
                     "uninstall" => Self::Uninstall,
+                    "ui" => Self::Ui {
+                        page: String::new(),
+                    },
                     _ => Self::New,
                 };
                 (name, about, variant.group_index())
@@ -237,6 +244,27 @@ fn format_interval_for_display(minutes: u64) -> String {
     } else {
         format!("{minutes}m")
     }
+}
+
+/// Parse an interval string such as `"30m"`, `"6h"`, or `"1d"` into minutes.
+///
+/// # Errors
+///
+/// Returns an error string if the input cannot be parsed.
+pub fn parse_interval_str(input: &str) -> Result<u64, String> {
+    parse_interval(input)
+}
+
+/// Format an interval in minutes for compact display (e.g., `"1d"`, `"6h"`, `"30m"`).
+#[must_use]
+pub fn format_interval(minutes: u64) -> String {
+    format_interval_for_display(minutes)
+}
+
+/// Return the built-in default Unsplash collections as `(id, label)` pairs.
+#[must_use]
+pub fn default_collections_info() -> Vec<(String, String)> {
+    get_default_collections_info()
 }
 
 fn get_default_collections_info() -> Vec<(String, String)> {
@@ -1068,10 +1096,6 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
             run_async(manager::prev())?;
             println!("⏪ Previous wallpaper set.");
         }
-        Commands::Dislike => {
-            run_async(manager::dislike())?;
-            println!("👎 Wallpaper blocked and replaced with a new one.");
-        }
         Commands::Status => {
             let data = AppData::load()?;
             println!(
@@ -1350,7 +1374,6 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
                 println!("Mood: {}", config.mood);
             }
             println!("Min Width: {}px", config.min_width);
-            println!("Blocked Wallpapers: {}", data.blocked_ids.len());
         }
         Commands::Seasonal {
             action,
@@ -1504,6 +1527,12 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
             }
         }
         Commands::Uninstall => handle_uninstall()?,
+        Commands::Ui { page } => {
+            let ui_page = crate::gui::UiPage::from_str_arg(page).ok_or_else(|| {
+                anyhow::anyhow!("Unknown UI page '{page}'. Use 'setup', 'info', or 'about'.")
+            })?;
+            crate::gui::run(ui_page)?;
+        }
     }
     Ok(())
 }

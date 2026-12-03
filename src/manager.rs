@@ -47,48 +47,6 @@ pub async fn new() -> Result<()> {
     fetch_and_set_new(&mut app_data).await
 }
 
-/// Block the current wallpaper so it is never shown again, remove it from history,
-/// and immediately fetch a new wallpaper.
-#[allow(clippy::missing_errors_doc)]
-pub async fn dislike() -> Result<()> {
-    let mut app_data = AppData::load()?;
-
-    if !app_data.history.is_empty() {
-        let idx = app_data
-            .state
-            .current_history_index
-            .min(app_data.history.len() - 1);
-        let removed = app_data.history.remove(idx);
-
-        if !app_data.blocked_ids.contains(&removed.id) {
-            app_data.blocked_ids.push(removed.id.clone());
-        }
-
-        if let Ok(data_dir) = AppData::get_data_dir() {
-            let file_path = data_dir.join("wallpapers").join(&removed.filename);
-            if file_path.exists() {
-                let _ = std::fs::remove_file(&file_path);
-            }
-        }
-
-        if app_data.history.is_empty() {
-            app_data.state.current_history_index = 0;
-            app_data.state.current_wallpaper_id = None;
-        } else {
-            app_data.state.current_history_index = idx.min(app_data.history.len() - 1);
-            app_data.state.current_wallpaper_id = Some(
-                app_data.history[app_data.state.current_history_index]
-                    .id
-                    .clone(),
-            );
-        }
-
-        app_data.save()?;
-    }
-
-    fetch_and_set_new(&mut app_data).await
-}
-
 #[allow(clippy::missing_errors_doc)]
 pub async fn next() -> Result<()> {
     let mut app_data = AppData::load()?;

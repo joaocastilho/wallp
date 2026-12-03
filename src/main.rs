@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 mod cli;
 mod config;
+mod gui;
 mod logging;
 mod manager;
 mod scheduler;
@@ -82,7 +83,7 @@ fn main() -> ExitCode {
     #[allow(clippy::single_match_else)]
     match &cli.command {
         Some(cmd) => {
-            // Allow settings/info/status/list/config/folder commands without initialization
+            // Allow settings/info/status/list/config/folder/ui commands without initialization
             let needs_init = !matches!(
                 cmd,
                 Commands::Settings
@@ -91,7 +92,13 @@ fn main() -> ExitCode {
                     | Commands::List
                     | Commands::Config
                     | Commands::Folder
+                    | Commands::Ui { .. }
             );
+            // Detach console on Windows when launching GUI windows outside a terminal
+            #[cfg(target_os = "windows")]
+            if matches!(cmd, Commands::Ui { .. }) && !in_terminal {
+                win_utils::detach_console();
+            }
             // Auto-run setup on first install
             if needs_init && !cli::is_initialized() {
                 println!("{ASCII_ART}");

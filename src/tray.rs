@@ -100,18 +100,17 @@ pub fn run() -> ExitCode {
     let item_new = MenuItem::new("New Wallpaper", true, None);
     let item_next = MenuItem::new("Next", true, None);
     let item_prev = MenuItem::new("Previous", true, None);
-    let item_dislike = MenuItem::new("Dislike & Skip", true, None);
     let item_info = MenuItem::new("Info", true, None);
     let item_setup = MenuItem::new("Setup", true, None);
     let item_folder = MenuItem::new("Open Folder", true, None);
     let item_config = MenuItem::new("Open Config", true, None);
+    let item_about = MenuItem::new("About", true, None);
     let item_quit = MenuItem::new("Quit", true, None);
 
     if let Err(e) = tray_menu.append_items(&[
         &item_new,
         &item_next,
         &item_prev,
-        &item_dislike,
         &item_info,
         &PredefinedMenuItem::separator(),
         &item_pause,
@@ -122,6 +121,7 @@ pub fn run() -> ExitCode {
         &PredefinedMenuItem::separator(),
         &item_autostart,
         &PredefinedMenuItem::separator(),
+        &item_about,
         &item_quit,
     ]) {
         tracing::error!("Failed to create tray menu: {e}");
@@ -166,40 +166,18 @@ pub fn run() -> ExitCode {
                         spawn_oneshot(manager::prev);
                     } else if event.id == item_new.id() {
                         spawn_oneshot(manager::new);
-                    } else if event.id == item_dislike.id() {
-                        spawn_oneshot(manager::dislike);
                     } else if event.id == item_info.id() {
-                        static INFO_TERMINAL_OPEN: std::sync::atomic::AtomicBool =
+                        static INFO_OPEN: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
-                        if INFO_TERMINAL_OPEN
-                            .compare_exchange(
-                                false,
-                                true,
-                                std::sync::atomic::Ordering::AcqRel,
-                                std::sync::atomic::Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            spawn_guarded_child(&INFO_TERMINAL_OPEN, spawn_info_terminal);
-                        }
+                        spawn_ui_window(&INFO_OPEN, "info");
                     } else if event.id == item_setup.id() {
-                        static SETUP_RUNNING: std::sync::atomic::AtomicBool =
+                        static SETUP_OPEN: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
-                        if SETUP_RUNNING
-                            .compare_exchange(
-                                false,
-                                true,
-                                std::sync::atomic::Ordering::AcqRel,
-                                std::sync::atomic::Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            spawn_guarded_child(&SETUP_RUNNING, || {
-                                std::env::current_exe().ok().and_then(|exe| {
-                                    std::process::Command::new(exe).arg("setup").spawn().ok()
-                                })
-                            });
-                        }
+                        spawn_ui_window(&SETUP_OPEN, "setup");
+                    } else if event.id == item_about.id() {
+                        static ABOUT_OPEN: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        spawn_ui_window(&ABOUT_OPEN, "about");
                     } else if event.id == item_folder.id() {
                         if let Ok(data_dir) = AppData::get_data_dir() {
                             let _ = open::that(data_dir.join("wallpapers"));
@@ -296,65 +274,39 @@ fn check_autostart_status() -> bool {
     auto.is_enabled().unwrap_or(false)
 }
 
-fn spawn_guarded_child<F>(flag: &'static std::sync::atomic::AtomicBool, spawner: F)
-where
-    F: FnOnce() -> Option<std::process::Child> + Send + 'static,
-{
-    if let Some(mut child) = spawner() {
+fn spawn_ui_window(flag: &'static std::sync::atomic::AtomicBool, page: &'static str) {
+    if flag
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    let child = std::env::current_exe().ok().and_then(|exe| {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["ui", page]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn().ok()
+    });
+
+    if let Some(mut child) = child {
         std::thread::spawn(move || {
             let _ = child.wait();
             flag.store(false, std::sync::atomic::Ordering::Release);
         });
     } else {
+        tracing::error!("Failed to spawn GUI window for '{page}'");
         flag.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-fn spawn_info_terminal() -> Option<std::process::Child> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_str = exe.display().to_string();
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "/wait", "cmd", "/k", &exe_str, "info"])
-            .spawn()
-            .ok()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let terminals = [
-            "gnome-terminal",
-            "konsole",
-            "xfce4-terminal",
-            "xterm",
-            "x-terminal-emulator",
-        ];
-        for terminal in terminals {
-            if let Ok(child) = std::process::Command::new(terminal)
-                .args(["-e", &exe_str, "info"])
-                .spawn()
-            {
-                return Some(child);
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let terminals = ["iTerm", "Terminal"];
-        for terminal in terminals {
-            if let Ok(child) = std::process::Command::new("osascript")
-                .args([
-                    "-e",
-                    &format!("tell app \"{terminal}\" to do script \"{exe_str} info\""),
-                ])
-                .spawn()
-            {
-                return Some(child);
-            }
-        }
-        None
     }
 }
 

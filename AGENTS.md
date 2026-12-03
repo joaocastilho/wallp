@@ -73,6 +73,7 @@ wallp/
 │   ├── main.rs       # Entry point, Windows console detection/detachment, banner
 │   ├── lib.rs        # Library module exports
 │   ├── cli.rs        # CLI commands (clap), setup wizard, autostart, PATH management
+│   ├── gui.rs        # Native cross-OS egui/eframe windows (Settings, Info preview, About)
 │   ├── config.rs     # AppData, Config, Hemisphere, Mood, State, Wallpaper + atomic persistence
 │   ├── selector.rs   # Seasonal queries, off-season keyword filter, mood/luminance & quality scoring
 │   ├── manager.rs    # Batch candidate fetching, wallpaper & lockscreen setting, history, dislike
@@ -102,6 +103,7 @@ wallp/
 |------------|---------|---------|
 | `tao` | 0.38.0 | System tray event loop |
 | `tray-icon` | 0.28.0 | Native system tray icon & menu |
+| `eframe` | 0.38.0 | Native cross-OS GUI windows (`glow` backend, `Setup`, `Info`, `About`) |
 | `wallpaper` | 3.2.0 | Desktop wallpaper setter |
 | `reqwest` | 0.13.5 | Async HTTP client for Unsplash API |
 | `tokio` | 1.54.1 | Async runtime (lazy single-threaded runtimes in CLI/tray/scheduler) |
