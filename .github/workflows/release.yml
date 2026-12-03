@@ -99,6 +99,45 @@ jobs:
             echo "TAG_NAME=$(git describe --tags --abbrev=0)" >> $GITHUB_ENV
           fi
 
+      - name: Generate human-friendly release notes
+        run: |
+          set -euo pipefail
+          TAG="${TAG_NAME}"
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || echo "")
+
+          # 1. Prefer curated product-focused notes from CHANGELOG.md if a section for this tag exists
+          if [ -f CHANGELOG.md ] && grep -qE "^## ${TAG}(\s|$)" CHANGELOG.md; then
+            awk -v tag="$TAG" '
+              $0 ~ "^## " tag "([[:space:]]|$)" { in_section=1; next }
+              /^## / && in_section { exit }
+              in_section { print }
+            ' CHANGELOG.md | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba' -e '}' > release_notes.md
+          else
+            # 2. Otherwise auto-generate clean, non-technical bullets from user-facing commits
+            RANGE="${PREV_TAG:+${PREV_TAG}..${TAG}}"
+            COMMITS=$(git log ${RANGE:-$TAG} --pretty=format:"%s" --no-merges)
+
+            FEATURES=$(echo "$COMMITS" | grep -E '^feat(\([^)]+\))?!?:' | sed -E 's/^feat(\([^)]+\))?!?:[[:space:]]*//' | sed -E 's/^(.)/\U\1/' | sed 's/^/- /' || true)
+            FIXES=$(echo "$COMMITS" | grep -E '^(fix|perf)(\([^)]+\))?!?:' | sed -E 's/^(fix|perf)(\([^)]+\))?!?:[[:space:]]*//' | sed -E 's/^(.)/\U\1/' | sed 's/^/- /' || true)
+
+            : > release_notes.md
+            if [ -n "$FEATURES" ]; then
+              printf "### What's New\n%s\n\n" "$FEATURES" >> release_notes.md
+            fi
+            if [ -n "$FIXES" ]; then
+              printf "### Improvements & Fixes\n%s\n\n" "$FIXES" >> release_notes.md
+            fi
+            if [ ! -s release_notes.md ]; then
+              printf -- "- General improvements and maintenance updates.\n" >> release_notes.md
+            fi
+          fi
+
+          if [ -n "$PREV_TAG" ]; then
+            printf "\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" "${{ github.repository }}" "$PREV_TAG" "$TAG" >> release_notes.md
+          fi
+
+          cat release_notes.md
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -110,6 +149,7 @@ jobs:
         with:
           files: artifacts/**/*
           tag_name: ${{ env.TAG_NAME }}
-          generate_release_notes: true
+          body_path: release_notes.md
+          generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
