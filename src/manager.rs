@@ -1,7 +1,9 @@
 use crate::config::{AppData, Wallpaper};
+use crate::selector::{self, Season, SelectionContext};
 use crate::unsplash::UnsplashClient;
 use anyhow::Result;
 use chrono::Utc;
+use std::collections::HashSet;
 
 #[allow(clippy::missing_errors_doc, clippy::unused_async)]
 pub async fn set_lockscreen_wallpaper(path: &std::path::Path) -> Result<()> {
@@ -41,6 +43,48 @@ async fn set_lockscreen_from_file(app_data: &AppData, path: &std::path::Path) ->
 #[allow(clippy::missing_errors_doc)]
 pub async fn new() -> Result<()> {
     let mut app_data = AppData::load()?;
+    fetch_and_set_new(&mut app_data).await
+}
+
+/// Block the current wallpaper so it is never shown again, remove it from history,
+/// and immediately fetch a new wallpaper.
+#[allow(clippy::missing_errors_doc)]
+pub async fn dislike() -> Result<()> {
+    let mut app_data = AppData::load()?;
+
+    if !app_data.history.is_empty() {
+        let idx = app_data
+            .state
+            .current_history_index
+            .min(app_data.history.len() - 1);
+        let removed = app_data.history.remove(idx);
+
+        if !app_data.blocked_ids.contains(&removed.id) {
+            app_data.blocked_ids.push(removed.id.clone());
+        }
+
+        if let Ok(data_dir) = AppData::get_data_dir() {
+            let file_path = data_dir.join("wallpapers").join(&removed.filename);
+            if file_path.exists() {
+                let _ = std::fs::remove_file(&file_path);
+            }
+        }
+
+        if app_data.history.is_empty() {
+            app_data.state.current_history_index = 0;
+            app_data.state.current_wallpaper_id = None;
+        } else {
+            app_data.state.current_history_index = idx.min(app_data.history.len() - 1);
+            app_data.state.current_wallpaper_id = Some(
+                app_data.history[app_data.state.current_history_index]
+                    .id
+                    .clone(),
+            );
+        }
+
+        app_data.save()?;
+    }
+
     fetch_and_set_new(&mut app_data).await
 }
 
@@ -172,24 +216,90 @@ async fn set_wallpaper_from_history(wallpaper: &Wallpaper) -> Result<()> {
     Ok(())
 }
 
+const CANDIDATE_BATCH_SIZE: usize = 15;
+
+async fn fetch_best_candidate(
+    client: &UnsplashClient,
+    app_data: &AppData,
+) -> Result<crate::unsplash::UnsplashPhoto> {
+    let season = Season::current(app_data.config.hemisphere);
+    let resolved_mood = selector::current_resolved_mood(app_data.config.mood);
+
+    let ctx = SelectionContext {
+        seasonal_enabled: app_data.config.seasonal_enabled,
+        season,
+        mood: resolved_mood,
+        min_width: app_data.config.min_width,
+        history_ids: app_data.history.iter().map(|w| w.id.clone()).collect(),
+        blocked_ids: app_data.blocked_ids.iter().cloned().collect(),
+    };
+
+    let seed = Utc::now().timestamp_subsec_nanos() as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let roll = (seed % 100) as u8;
+    let use_seasonal = selector::should_use_seasonal(
+        app_data.config.seasonal_enabled,
+        app_data.config.seasonal_ratio,
+        roll,
+    );
+
+    if use_seasonal {
+        let query = selector::pick_seasonal_query(season, seed);
+        tracing::info!("Fetching seasonal batch ({season}) with query: {query}");
+        match client
+            .fetch_random_batch(&[], Some(query), CANDIDATE_BATCH_SIZE)
+            .await
+        {
+            Ok(candidates) => {
+                if let Some(photo) = selector::select_best_photo(candidates, &ctx) {
+                    return Ok(photo);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Seasonal query fetch failed ({e}); falling back to collections");
+            }
+        }
+    }
+
+    if app_data.config.collections.is_empty() {
+        anyhow::bail!(
+            "Could not find a suitable seasonal wallpaper and no fallback collections are configured."
+        );
+    }
+
+    let candidates = client
+        .fetch_random_batch(&app_data.config.collections, None, CANDIDATE_BATCH_SIZE)
+        .await?;
+
+    let blocked_set: HashSet<String> = app_data.blocked_ids.iter().cloned().collect();
+    selector::select_best_photo(candidates.clone(), &ctx)
+        .or_else(|| {
+            candidates
+                .into_iter()
+                .find(|p| !blocked_set.contains(&p.id))
+        })
+        .ok_or_else(|| anyhow::anyhow!("All returned wallpapers are blocked"))
+}
+
 async fn fetch_and_set_new(app_data: &mut AppData) -> Result<()> {
     if app_data.config.unsplash_access_key.is_empty() {
         anyhow::bail!("Unsplash Access Key is missing. Run 'wallp setup' to configure.");
     }
 
-    if app_data.config.collections.is_empty() {
+    if app_data.config.collections.is_empty() && !app_data.config.seasonal_enabled {
         anyhow::bail!("No collections configured. Run 'wallp setup' to add collections.");
     }
 
     let client = UnsplashClient::new(&app_data.config.unsplash_access_key);
-    let photo = client.fetch_random(&app_data.config.collections).await?;
+    let photo = fetch_best_candidate(&client, app_data).await?;
 
     let filename = format!("wallpaper_{}.jpg", photo.id);
     let data_dir = AppData::get_data_dir()?;
     let wallpapers_dir = data_dir.join("wallpapers");
     let file_path = wallpapers_dir.join(&filename);
 
-    client.download_image(&photo.urls.full, &file_path).await?;
+    let download_url = photo.download_url();
+    client.download_image(&download_url, &file_path).await?;
 
     file_path.to_str().map_or_else(
         || {

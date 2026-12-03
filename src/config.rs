@@ -3,12 +3,52 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Hemisphere {
+    #[default]
+    North,
+    South,
+}
+
+impl std::fmt::Display for Hemisphere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::North => write!(f, "north"),
+            Self::South => write!(f, "south"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mood {
+    #[default]
+    Auto,
+    Dark,
+    Bright,
+    Any,
+}
+
+impl std::fmt::Display for Mood {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Dark => write!(f, "dark"),
+            Self::Bright => write!(f, "bright"),
+            Self::Any => write!(f, "any"),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AppData {
     pub config: Config,
     pub state: State,
     #[serde(default)]
     pub history: Vec<Wallpaper>,
+    #[serde(default)]
+    pub blocked_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -21,6 +61,11 @@ pub struct Config {
     pub retention_days: Option<u64>,
     pub lockscreen_enabled: bool,
     pub lockscreen_collections: Vec<String>,
+    pub seasonal_enabled: bool,
+    pub hemisphere: Hemisphere,
+    pub seasonal_ratio: u8,
+    pub mood: Mood,
+    pub min_width: u32,
 }
 
 impl Config {}
@@ -58,6 +103,11 @@ impl Default for Config {
             retention_days: Some(7),
             lockscreen_enabled: true,
             lockscreen_collections: Vec::new(),
+            seasonal_enabled: true,
+            hemisphere: Hemisphere::North,
+            seasonal_ratio: 70,
+            mood: Mood::Auto,
+            min_width: 1920,
         }
     }
 }
@@ -265,12 +315,12 @@ mod tests {
     #[test]
     fn test_config_default() {
         let config = Config::default();
-        assert!(config.unsplash_access_key.is_empty());
+        assert_eq!(config.unsplash_access_key, "");
         assert_eq!(config.collections.len(), 3);
         assert_eq!(config.interval_minutes, 1440);
         assert_eq!(config.retention_days, Some(7));
         assert!(config.lockscreen_enabled);
-        assert!(config.lockscreen_collections.is_empty());
+        assert_eq!(config.lockscreen_collections, Vec::<String>::new());
     }
 
     #[test]

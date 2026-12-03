@@ -1,5 +1,6 @@
-use crate::config::AppData;
+use crate::config::{AppData, Hemisphere, Mood};
 use crate::manager;
+use crate::selector::{self, Season};
 use anyhow::{Context, Result};
 use chrono::DateTime;
 pub use clap::{Parser, Subcommand};
@@ -56,6 +57,8 @@ pub enum Commands {
     Next,
     /// go back to previous wallpaper
     Prev,
+    /// dislike current wallpaper, block it, and fetch a new one
+    Dislike,
     /// show current wallpaper details
     Info,
     /// set wallpaper by number from history (shows list if no number provided)
@@ -77,6 +80,20 @@ pub enum Commands {
 
     /// run interactive setup wizard
     Setup,
+    /// configure seasonal awareness and mood preferences
+    Seasonal {
+        /// enable or disable seasonal mode ("on", "off", "status")
+        action: Option<String>,
+        /// hemisphere for season calculation ("north" or "south")
+        #[arg(long)]
+        hemisphere: Option<String>,
+        /// percentage of fetches using seasonal queries (0-100)
+        #[arg(long)]
+        ratio: Option<u8>,
+        /// color/brightness mood preference ("auto", "dark", "bright", "any")
+        #[arg(long)]
+        mood: Option<String>,
+    },
     /// configure lockscreen wallpaper
     Lockscreen {
         /// enable lockscreen (e.g., "on", "off", "status")
@@ -93,9 +110,11 @@ impl Commands {
     #[must_use]
     pub const fn group_index(&self) -> usize {
         match self {
-            Self::New | Self::Next | Self::Prev | Self::Info | Self::Set { .. } => 0,
+            Self::New | Self::Next | Self::Prev | Self::Dislike | Self::Info | Self::Set { .. } => {
+                0
+            }
             Self::Status | Self::List | Self::Settings | Self::Folder | Self::Config => 1,
-            Self::Setup | Self::Uninstall | Self::Lockscreen { .. } => 2,
+            Self::Setup | Self::Seasonal { .. } | Self::Uninstall | Self::Lockscreen { .. } => 2,
         }
     }
 
@@ -113,6 +132,7 @@ impl Commands {
                 let variant = match name.as_str() {
                     "next" => Self::Next,
                     "prev" => Self::Prev,
+                    "dislike" => Self::Dislike,
                     "info" => Self::Info,
                     "set" => Self::Set { index: None },
                     "status" => Self::Status,
@@ -121,6 +141,12 @@ impl Commands {
                     "folder" => Self::Folder,
                     "config" => Self::Config,
                     "setup" => Self::Setup,
+                    "seasonal" => Self::Seasonal {
+                        action: None,
+                        hemisphere: None,
+                        ratio: None,
+                        mood: None,
+                    },
                     "lockscreen" => Self::Lockscreen {
                         action: None,
                         collections: None,
@@ -219,9 +245,7 @@ pub fn is_initialized() -> bool {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            AppData::get_data_dir()
-                .map(|dir| dir.join(get_exe_name()).exists())
-                .unwrap_or(false)
+            AppData::get_data_dir().is_ok_and(|dir| dir.join(get_exe_name()).exists())
         }
     };
 
@@ -1005,6 +1029,10 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
             rt.block_on(manager::prev())?;
             println!("⏪ Previous wallpaper set.");
         }
+        Commands::Dislike => {
+            rt.block_on(manager::dislike())?;
+            println!("👎 Wallpaper blocked and replaced with a new one.");
+        }
         Commands::Status => {
             let data = AppData::load()?;
             println!(
@@ -1274,6 +1302,125 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
                     config.lockscreen_collections.join(", ")
                 };
                 println!("LockScreen Collections: {lockscreen_col_str}");
+            }
+            let current_season = Season::current(config.hemisphere);
+            if config.seasonal_enabled {
+                println!(
+                    "Seasonal Mode: Enabled ({current_season}, {}, {}% seasonal)",
+                    config.hemisphere,
+                    config.seasonal_ratio.min(100)
+                );
+            } else {
+                println!("Seasonal Mode: Disabled");
+            }
+            let resolved_mood = selector::current_resolved_mood(config.mood);
+            if config.mood == Mood::Auto {
+                println!("Mood: auto (currently {resolved_mood})");
+            } else {
+                println!("Mood: {}", config.mood);
+            }
+            println!("Min Width: {}px", config.min_width);
+            println!("Blocked Wallpapers: {}", data.blocked_ids.len());
+        }
+        Commands::Seasonal {
+            action,
+            hemisphere,
+            ratio,
+            mood,
+        } => {
+            let mut data = AppData::load()?;
+            let mut changed = false;
+
+            if let Some(hemi) = hemisphere {
+                match hemi.to_lowercase().as_str() {
+                    "north" | "n" => {
+                        data.config.hemisphere = Hemisphere::North;
+                        changed = true;
+                        println!("✅ Hemisphere set to north.");
+                    }
+                    "south" | "s" => {
+                        data.config.hemisphere = Hemisphere::South;
+                        changed = true;
+                        println!("✅ Hemisphere set to south.");
+                    }
+                    other => {
+                        anyhow::bail!("Unknown hemisphere '{other}'. Use 'north' or 'south'.");
+                    }
+                }
+            }
+
+            if let Some(r) = ratio {
+                data.config.seasonal_ratio = (*r).min(100);
+                changed = true;
+                println!("✅ Seasonal ratio set to {}%.", data.config.seasonal_ratio);
+            }
+
+            if let Some(m) = mood {
+                match m.to_lowercase().as_str() {
+                    "auto" => {
+                        data.config.mood = Mood::Auto;
+                        changed = true;
+                        println!("✅ Mood set to auto (matches time of day).");
+                    }
+                    "dark" => {
+                        data.config.mood = Mood::Dark;
+                        changed = true;
+                        println!("✅ Mood set to dark.");
+                    }
+                    "bright" => {
+                        data.config.mood = Mood::Bright;
+                        changed = true;
+                        println!("✅ Mood set to bright.");
+                    }
+                    "any" => {
+                        data.config.mood = Mood::Any;
+                        changed = true;
+                        println!("✅ Mood set to any.");
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "Unknown mood '{other}'. Use 'auto', 'dark', 'bright', or 'any'."
+                        );
+                    }
+                }
+            }
+
+            match action.as_deref() {
+                Some("on" | "enable") => {
+                    data.config.seasonal_enabled = true;
+                    changed = true;
+                    println!("✅ Seasonal mode enabled.");
+                }
+                Some("off" | "disable") => {
+                    data.config.seasonal_enabled = false;
+                    changed = true;
+                    println!("✅ Seasonal mode disabled.");
+                }
+                Some("status") | None => {
+                    if !changed {
+                        let season = Season::current(data.config.hemisphere);
+                        let resolved = selector::current_resolved_mood(data.config.mood);
+                        println!();
+                        println!(
+                            "Seasonal Mode: {}",
+                            if data.config.seasonal_enabled {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            }
+                        );
+                        println!("Current Season: {season} ({})", data.config.hemisphere);
+                        println!("Seasonal Ratio: {}%", data.config.seasonal_ratio.min(100));
+                        println!("Mood: {} (currently {resolved})", data.config.mood);
+                    }
+                }
+                Some(other) => {
+                    anyhow::bail!("Unknown action '{other}'. Use 'on', 'off', or 'status'.");
+                }
+            }
+
+            if changed {
+                data.save()?;
             }
         }
         Commands::Lockscreen {
@@ -1981,7 +2128,7 @@ export EDITOR=vim"#;
     #[test]
     fn test_all_commands() {
         let commands = Commands::all_commands();
-        assert!(!commands.is_empty());
+        assert_ne!(commands, []);
         assert!(commands.iter().any(|(name, _, _)| name == "new"));
     }
 

@@ -95,6 +95,7 @@ pub fn run() -> ExitCode {
     let item_new = MenuItem::new("New Wallpaper", true, None);
     let item_next = MenuItem::new("Next", true, None);
     let item_prev = MenuItem::new("Previous", true, None);
+    let item_dislike = MenuItem::new("Dislike & Skip", true, None);
     let item_info = MenuItem::new("Info", true, None);
     let item_setup = MenuItem::new("Setup", true, None);
     let item_folder = MenuItem::new("Open Folder", true, None);
@@ -105,6 +106,7 @@ pub fn run() -> ExitCode {
         &item_new,
         &item_next,
         &item_prev,
+        &item_dislike,
         &item_info,
         &PredefinedMenuItem::separator(),
         &item_pause,
@@ -159,6 +161,8 @@ pub fn run() -> ExitCode {
                         spawn_oneshot(manager::prev);
                     } else if event.id == item_new.id() {
                         spawn_oneshot(manager::new);
+                    } else if event.id == item_dislike.id() {
+                        spawn_oneshot(manager::dislike);
                     } else if event.id == item_info.id() {
                         static INFO_TERMINAL_OPEN: std::sync::OnceLock<()> =
                             std::sync::OnceLock::new();

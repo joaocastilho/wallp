@@ -3,27 +3,56 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct UnsplashPhoto {
     pub id: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub alt_description: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub likes: Option<u32>,
     pub urls: UnsplashUrls,
     pub user: UnsplashUser,
     pub links: UnsplashLinks,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct UnsplashUrls {
-    pub full: String,
+impl UnsplashPhoto {
+    /// Returns an optimized download URL using Imgix sizing parameters on `urls.raw`
+    /// when available, falling back to `urls.full`.
+    #[must_use]
+    pub fn download_url(&self) -> String {
+        if let Some(raw) = &self.urls.raw
+            && !raw.is_empty()
+        {
+            let sep = if raw.contains('?') { '&' } else { '?' };
+            return format!("{raw}{sep}w=3840&q=85&fm=jpg&fit=max");
+        }
+        self.urls.full.clone()
+    }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnsplashUrls {
+    pub full: String,
+    #[serde(default)]
+    pub raw: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct UnsplashUser {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct UnsplashLinks {
     pub html: String,
 }
@@ -47,24 +76,41 @@ impl UnsplashClient {
         }
     }
 
+    /// Fetch a batch of random landscape photos from Unsplash using either a search query
+    /// or a list of collection IDs.
     ///
     /// # Errors
     ///
-    /// Returns an error if the network request fails, if the response is not a valid JSON or missing elements,
+    /// Returns an error if the network request fails, if the response is not valid JSON,
     /// or if the API returns an error status code.
-    pub async fn fetch_random(&self, collections: &[String]) -> Result<UnsplashPhoto> {
+    pub async fn fetch_random_batch(
+        &self,
+        collections: &[String],
+        query: Option<&str>,
+        count: usize,
+    ) -> Result<Vec<UnsplashPhoto>> {
         let url = "https://api.unsplash.com/photos/random";
+        let clamped_count = count.clamp(1, 30).to_string();
         let collection_str = collections.join(",");
+
+        let mut params: Vec<(&str, &str)> = vec![
+            ("orientation", "landscape"),
+            ("count", clamped_count.as_str()),
+        ];
+
+        if let Some(q) = query
+            && !q.trim().is_empty()
+        {
+            params.push(("query", q));
+        } else if !collection_str.is_empty() {
+            params.push(("collections", collection_str.as_str()));
+        }
 
         let response = self
             .client
             .get(url)
             .header("Authorization", format!("Client-ID {}", self.access_key))
-            .query(&[
-                ("collections", collection_str.as_str()),
-                ("orientation", "landscape"),
-                ("count", "1"),
-            ])
+            .query(&params)
             .send()
             .await
             .context("Failed to send Unsplash request")?;
@@ -80,6 +126,21 @@ impl UnsplashClient {
             .await
             .context("Failed to parse Unsplash response")?;
 
+        if photos.is_empty() {
+            anyhow::bail!("No photos returned");
+        }
+
+        Ok(photos)
+    }
+
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the network request fails, if the response is not a valid JSON or missing elements,
+    /// or if the API returns an error status code.
+    #[allow(dead_code)]
+    pub async fn fetch_random(&self, collections: &[String]) -> Result<UnsplashPhoto> {
+        let photos = self.fetch_random_batch(collections, None, 1).await?;
         photos.into_iter().next().context("No photos returned")
     }
 
@@ -195,6 +256,36 @@ mod tests {
         assert_eq!(photo.id, "abc123");
         assert_eq!(photo.description, None);
         assert_eq!(photo.alt_description, None);
+        assert_eq!(photo.download_url(), "https://example.com/full.jpg");
+        Ok(())
+    }
+
+    #[test]
+    fn test_unsplash_photo_download_url_uses_raw_with_imgix() -> anyhow::Result<()> {
+        let json = r##"{
+            "id": "raw123",
+            "slug": "snowy-peaks-raw123",
+            "width": 5472,
+            "height": 3648,
+            "color": "#1a2b3c",
+            "likes": 420,
+            "urls": {
+                "full": "https://example.com/full.jpg",
+                "raw": "https://images.unsplash.com/photo-123?ixid=abc"
+            },
+            "user": { "name": "Jane" },
+            "links": { "html": "https://unsplash.com/photos/raw123" }
+        }"##;
+
+        let photo: UnsplashPhoto = serde_json::from_str(json)?;
+        assert_eq!(photo.width, Some(5472));
+        assert_eq!(photo.height, Some(3648));
+        assert_eq!(photo.color.as_deref(), Some("#1a2b3c"));
+        assert_eq!(photo.likes, Some(420));
+        assert_eq!(
+            photo.download_url(),
+            "https://images.unsplash.com/photo-123?ixid=abc&w=3840&q=85&fm=jpg&fit=max"
+        );
         Ok(())
     }
 }

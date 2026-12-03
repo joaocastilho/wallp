@@ -10,34 +10,34 @@ authors = ["Joao Castilho"]
 # This section is empty but needed to quiet winres warnings
 
 [dependencies]
-anyhow = "1.0.100"
+anyhow = "1.0.105"
 auto-launch = "0.6.0"
-chrono = { version = "0.4.43", features = ["serde"] }
-clap = { version = "4.5.57", features = ["derive"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
 dialoguer = "0.12.0"
 directories = "6.0.0"
-image = "0.25"
-open = "5.3.3"
-reqwest = { version = "0.13.1", features = ["json", "query"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+image = "0.25.10"
+open = "5.4.5"
+reqwest = { version = "0.13.5", features = ["json", "query"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 single-instance = "0.3.3"
-tao = "0.34.5"
-tokio = { version = "1.49.0", features = ["full"] }
+tao = "0.38.0"
+tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
-tracing-appender = "0.2.4"
-tracing-subscriber = "0.3.22"
-tray-icon = "0.21.3"
+tracing-appender = "0.2.5"
+tracing-subscriber = "0.3.23"
+tray-icon = "0.28.0"
 wallpaper = "3.2.0"
-which = "7"
-time = ">=0.3.47"
+which = "8.0.6"
+time = ">=0.3.55"
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "UI_Notifications", "Data_Xml_Dom", "System_UserProfile", "Storage", "Storage_Streams", "Foundation"] }
-winreg = "0.55.0"
-notify-rust = "4.11.3"
+windows = { version = "0.101.0", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "UI_Notifications", "Data_Xml_Dom", "System_UserProfile", "Storage", "Storage_Streams", "Foundation"] }
+winreg = "0.56.0"
+notify-rust = "4.19.0"
 
 [target.'cfg(not(windows))'.dependencies]
-notify-rust = "4.11.3"
+notify-rust = "4.19.0"
 
 [features]
 tray = []
@@ -47,6 +47,6 @@ default = ["tray"]
 winres = "0.1.12"
 
 [dev-dependencies]
-assert_cmd = "2.0.16"
-tempfile = "3.16.0"
+assert_cmd = "2.2.2"
+tempfile = "3.27.0"
 predicates = "3.1.3"

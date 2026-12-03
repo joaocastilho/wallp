@@ -9,6 +9,7 @@ mod config;
 mod logging;
 mod manager;
 mod scheduler;
+mod selector;
 mod tray;
 mod unsplash;
 
