@@ -97,20 +97,24 @@ impl Season {
         match self {
             Self::Winter => &[
                 "beach",
+                "beaches",
                 "tropical",
                 "palm",
+                "palms",
                 "surf",
+                "surfer",
                 "surfing",
                 "bikini",
                 "swimsuit",
                 "swimming",
                 "poolside",
-                "sunbath",
+                "sunbathing",
                 "summer",
                 "sandcastle",
                 "flamingo",
                 "coconut",
                 "snorkel",
+                "snorkeling",
                 "coral reef",
                 "desert dune",
                 "cactus",
@@ -262,6 +266,23 @@ fn photo_searchable_text(photo: &UnsplashPhoto) -> String {
     parts.join(" ").to_lowercase()
 }
 
+/// Check whether `keyword` matches `text`.
+/// Multi-word phrases match as substrings; single words match on ASCII alphanumeric word boundaries
+/// so e.g. `"surf"` does not falsely reject `"frozen lake surface"`.
+fn matches_keyword(text: &str, words: &[&str], keyword: &str) -> bool {
+    if keyword.contains(' ') {
+        text.contains(keyword)
+    } else {
+        words.contains(&keyword)
+    }
+}
+
+fn tokenize_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
 /// Returns `true` if the photo metadata mentions off-season keywords for `season`.
 #[must_use]
 pub fn is_off_season(photo: &UnsplashPhoto, season: Season) -> bool {
@@ -269,7 +290,11 @@ pub fn is_off_season(photo: &UnsplashPhoto, season: Season) -> bool {
     if text.is_empty() {
         return false;
     }
-    season.blocked_keywords().iter().any(|kw| text.contains(kw))
+    let words = tokenize_words(&text);
+    season
+        .blocked_keywords()
+        .iter()
+        .any(|kw| matches_keyword(&text, &words, kw))
 }
 
 /// Score a candidate photo based on resolution, aspect ratio, mood/luminance, likes, and seasonal fit.
@@ -336,11 +361,12 @@ pub fn score_photo(photo: &UnsplashPhoto, ctx: &SelectionContext) -> f64 {
     if ctx.seasonal_enabled {
         let text = photo_searchable_text(photo);
         if !text.is_empty() {
+            let words = tokenize_words(&text);
             let matches = ctx
                 .season
                 .preferred_keywords()
                 .iter()
-                .filter(|kw| text.contains(**kw))
+                .filter(|kw| matches_keyword(&text, &words, kw))
                 .count();
             #[allow(clippy::cast_precision_loss)]
             let bonus = (matches as f64 * 8.0).min(24.0);
@@ -594,5 +620,30 @@ mod tests {
 
         let chosen = select_best_photo(vec![low_res, bright_hd, dark_hd], &ctx);
         assert_eq!(chosen.map(|p| p.id), Some("dark_hd".to_string()));
+    }
+
+    #[test]
+    fn test_word_boundary_does_not_reject_frozen_surface_in_winter() {
+        let frozen_surface = make_photo(
+            "ice_surface",
+            Some("Frozen lake surface in winter mountains"),
+            None,
+            Some(3840),
+            Some(2160),
+            Some("#203040"),
+            Some(100),
+        );
+        assert!(!is_off_season(&frozen_surface, Season::Winter));
+
+        let surfer = make_photo(
+            "surfer",
+            Some("Person surfing ocean waves"),
+            None,
+            Some(3840),
+            Some(2160),
+            Some("#203040"),
+            Some(100),
+        );
+        assert!(is_off_season(&surfer, Season::Winter));
     }
 }

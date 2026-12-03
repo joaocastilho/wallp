@@ -44,9 +44,14 @@ pub fn run() -> ExitCode {
 
                 let handle = std::thread::Builder::new()
                     .name("scheduler".into())
-                    .spawn(|| match tokio::runtime::Runtime::new() {
-                        Ok(rt) => rt.block_on(scheduler::start_background_task()),
-                        Err(e) => tracing::error!("Failed to create tokio runtime: {e}"),
+                    .spawn(|| {
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt) => rt.block_on(scheduler::start_background_task()),
+                            Err(e) => tracing::error!("Failed to create tokio runtime: {e}"),
+                        }
                     });
 
                 match handle {
@@ -211,7 +216,7 @@ pub fn run() -> ExitCode {
                             app_data.state.is_running = !is_paused;
                             if let Err(e) = app_data.save() {
                                 tracing::error!("Failed to save scheduler state: {e}");
-                                item_pause.set_checked(is_paused);
+                                item_pause.set_checked(!is_paused);
                             }
                         }
                     } else if event.id == item_autostart.id() {
@@ -358,7 +363,10 @@ where
     std::thread::spawn(move || {
         // catch_unwind so a panic in a tray action doesn't kill the thread silently
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match tokio::runtime::Runtime::new() {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => {
                     if let Err(e) = rt.block_on(f()) {
                         tracing::error!("Tray action error: {e}");

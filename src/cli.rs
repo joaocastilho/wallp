@@ -404,15 +404,7 @@ pub fn setup_wizard() -> Result<()> {
 
     let defaults: Vec<bool> = all_items
         .iter()
-        .map(|(id, _, is_custom)| {
-            if id.is_empty() {
-                false
-            } else if *is_custom {
-                custom_collections.iter().any(|(cid, _)| cid == id)
-            } else {
-                current_collections.contains(id)
-            }
-        })
+        .map(|(id, _, _)| !id.is_empty() && current_collections.contains(id))
         .collect();
 
     println!("Select collections (Space to toggle, Enter to confirm):");
@@ -455,8 +447,12 @@ pub fn setup_wizard() -> Result<()> {
                     desc
                 };
 
-                updated_custom_collections.push((id.to_string(), final_desc));
-                new_collections.push(id.to_string());
+                if !updated_custom_collections.iter().any(|(cid, _)| cid == id) {
+                    updated_custom_collections.push((id.to_string(), final_desc));
+                }
+                if !new_collections.iter().any(|cid| cid == id) {
+                    new_collections.push(id.to_string());
+                }
             }
         } else {
             new_collections.push(all_items[*idx].0.clone());
@@ -722,10 +718,11 @@ fn add_to_path_windows() -> Result<()> {
     let (env, _) = hkcu.create_subkey("Environment")?; // Create or open
     let path_val: String = env.get_value("Path").unwrap_or_default();
 
+    let normalized_install = install_dir_str.trim_end_matches('\\');
     let paths: Vec<&str> = path_val.split(';').collect();
     if paths.iter().any(|p| {
-        p.eq_ignore_ascii_case(&install_dir_str)
-            || p.eq_ignore_ascii_case(&install_dir_str.replace('\\', ""))
+        p.trim_end_matches('\\')
+            .eq_ignore_ascii_case(normalized_install)
     }) {
         println!("ℹ️ Directory already in PATH");
         return Ok(());
@@ -738,9 +735,29 @@ fn add_to_path_windows() -> Result<()> {
     };
 
     env.set_value("Path", &new_path)?;
+    broadcast_environment_change();
     println!("✅ Added to PATH (restart terminal to apply changes)");
 
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn broadcast_environment_change() {
+    use std::ffi::CString;
+    if let Ok(param) = CString::new("Environment") {
+        // SAFETY: `param` is a valid NUL-terminated C string living for the duration of the call.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutA(
+                windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(param.as_ptr() as isize),
+                windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
+                5000,
+                None,
+            );
+        }
+    }
 }
 
 #[cfg(not(target_family = "unix"))]
@@ -1021,6 +1038,14 @@ fn start_background_process(exe_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("Failed to create tokio runtime")?;
+    rt.block_on(fut)
+}
+
 /// Handle the parsed CLI command.
 ///
 /// # Errors
@@ -1028,26 +1053,24 @@ fn start_background_process(exe_path: &Path) -> Result<()> {
 /// Returns an error if the command fails to execute or if the tokio runtime fails to create.
 #[allow(clippy::too_many_lines)]
 pub fn handle_command(cmd: &Commands) -> Result<()> {
-    let rt = tokio::runtime::Runtime::new().context("Failed to create tokio runtime")?;
-
     match cmd {
         Commands::Setup => {
             setup_wizard()?;
         }
         Commands::New => {
-            rt.block_on(manager::new())?;
+            run_async(manager::new())?;
             println!("✨ New wallpaper set.");
         }
         Commands::Next => {
-            rt.block_on(manager::next())?;
+            run_async(manager::next())?;
             println!("⏩ Next wallpaper set.");
         }
         Commands::Prev => {
-            rt.block_on(manager::prev())?;
+            run_async(manager::prev())?;
             println!("⏪ Previous wallpaper set.");
         }
         Commands::Dislike => {
-            rt.block_on(manager::dislike())?;
+            run_async(manager::dislike())?;
             println!("👎 Wallpaper blocked and replaced with a new one.");
         }
         Commands::Status => {
@@ -1092,7 +1115,7 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
             }
 
             if let Some(idx) = index {
-                rt.block_on(manager::set_by_index(*idx))?;
+                run_async(manager::set_by_index(*idx))?;
                 println!("✅ Wallpaper set to index {idx}");
             } else {
                 println!("Select a wallpaper (most recent is 0):");
@@ -1160,7 +1183,7 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
 
                     match input.trim().parse::<usize>() {
                         Ok(idx) => {
-                            rt.block_on(manager::set_by_index(idx))?;
+                            run_async(manager::set_by_index(idx))?;
                             println!("✅ Wallpaper set to index {idx}");
                             break;
                         }
@@ -1788,25 +1811,8 @@ fn remove_from_path_windows() -> Result<()> {
 
     let new_path = paths.join(";");
     env.set_value("Path", &new_path)?;
+    broadcast_environment_change();
     println!("✅ Removed from PATH.");
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::CString;
-        if let Ok(param) = CString::new("Environment") {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutA(
-                    windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
-                    windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(param.as_ptr() as isize),
-                    windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
-                    5000,
-                    None,
-                );
-            }
-        }
-    }
 
     Ok(())
 }

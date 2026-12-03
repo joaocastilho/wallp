@@ -3,7 +3,6 @@ use crate::selector::{self, Season, SelectionContext};
 use crate::unsplash::UnsplashClient;
 use anyhow::Result;
 use chrono::Utc;
-use std::collections::HashSet;
 
 #[allow(clippy::missing_errors_doc, clippy::unused_async)]
 pub async fn set_lockscreen_wallpaper(path: &std::path::Path) -> Result<()> {
@@ -33,11 +32,13 @@ pub async fn set_lockscreen_wallpaper(path: &std::path::Path) -> Result<()> {
     }
 }
 
-async fn set_lockscreen_from_file(app_data: &AppData, path: &std::path::Path) -> Result<()> {
+async fn set_lockscreen_from_file(app_data: &AppData, path: &std::path::Path) {
     if !app_data.config.lockscreen_enabled {
-        return Ok(());
+        return;
     }
-    set_lockscreen_wallpaper(path).await
+    if let Err(e) = set_lockscreen_wallpaper(path).await {
+        tracing::warn!("Failed to update lockscreen wallpaper: {e}");
+    }
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -176,11 +177,11 @@ pub async fn set_by_index(index: usize) -> Result<()> {
         anyhow::bail!("No wallpaper in history");
     }
 
-    let actual_index = history_len.saturating_sub(1).saturating_sub(index);
-
-    if actual_index >= history_len {
+    if index >= history_len {
         anyhow::bail!("Invalid index {} (max is {})", index, history_len - 1);
     }
+
+    let actual_index = history_len - 1 - index;
 
     let wallpaper = app_data.history[actual_index].clone();
     if let Err(e) = set_wallpaper_from_history(&app_data, &wallpaper).await {
@@ -222,7 +223,7 @@ async fn set_wallpaper_from_history(app_data: &AppData, wallpaper: &Wallpaper) -
         None => return Err(anyhow::anyhow!("Wallpaper path contains invalid UTF-8")),
     }
 
-    set_lockscreen_from_file(app_data, &path).await?;
+    set_lockscreen_from_file(app_data, &path).await;
 
     Ok(())
 }
@@ -282,13 +283,13 @@ async fn fetch_best_candidate(
         .fetch_random_batch(&app_data.config.collections, None, CANDIDATE_BATCH_SIZE)
         .await?;
 
-    let blocked_set: HashSet<String> = app_data.blocked_ids.iter().cloned().collect();
-    selector::select_best_photo(candidates.clone(), &ctx)
-        .or_else(|| {
-            candidates
-                .into_iter()
-                .find(|p| !blocked_set.contains(&p.id))
-        })
+    let fallback_id = candidates
+        .iter()
+        .find(|p| !ctx.blocked_ids.contains(&p.id))
+        .cloned();
+
+    selector::select_best_photo(candidates, &ctx)
+        .or(fallback_id)
         .ok_or_else(|| anyhow::anyhow!("All returned wallpapers are blocked"))
 }
 
@@ -323,7 +324,7 @@ async fn fetch_and_set_new(app_data: &mut AppData) -> Result<()> {
         },
     )?;
 
-    set_lockscreen_from_file(app_data, &file_path).await?;
+    set_lockscreen_from_file(app_data, &file_path).await;
 
     let new_wallpaper = Wallpaper {
         id: photo.id.clone(),
