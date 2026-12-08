@@ -53,7 +53,7 @@ impl UiPage {
 pub fn run(page: UiPage) -> Result<()> {
     let (title, size, min_size) = match page {
         UiPage::Setup => ("Wallp - Settings", [640.0, 760.0], [540.0, 560.0]),
-        UiPage::Info => ("Wallp - Current Wallpaper", [600.0, 675.0], [500.0, 560.0]),
+        UiPage::Info => ("Wallp - Current Wallpaper", [600.0, 690.0], [500.0, 560.0]),
         UiPage::About => ("About Wallp", [440.0, 515.0], [400.0, 490.0]),
     };
 
@@ -86,11 +86,16 @@ pub fn run(page: UiPage) -> Result<()> {
                 && !screenshot_path.is_empty()
             {
                 let delay_frames = if page == UiPage::Info { 70 } else { 5 };
+                let scroll_y = std::env::var("WALLP_SCREENSHOT_SCROLL")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok());
                 return Ok(Box::new(ScreenshotWrapper {
                     inner,
                     path: std::path::PathBuf::from(screenshot_path),
                     frames: 0,
                     delay_frames,
+                    scroll_y,
+                    scrolled: false,
                     requested: false,
                 }));
             }
@@ -105,10 +110,31 @@ struct ScreenshotWrapper {
     path: std::path::PathBuf,
     frames: u32,
     delay_frames: u32,
+    scroll_y: Option<f32>,
+    scrolled: bool,
     requested: bool,
 }
 
 impl eframe::App for ScreenshotWrapper {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(delta_y) = self.scroll_y
+            && !self.scrolled
+            && self.frames >= self.delay_frames.saturating_sub(4).max(2)
+        {
+            self.scrolled = true;
+            raw_input
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(300.0, 350.0)));
+            raw_input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, delta_y),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.inner.ui(ui, frame);
         self.frames += 1;
@@ -256,6 +282,13 @@ fn apply_theme(ctx: &egui::Context) {
     style.spacing.slider_width = 220.0;
     style.spacing.interact_size = Vec2::new(40.0, 32.0);
     style.spacing.window_margin = Margin::same(18);
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: false,
+        bar_width: 8.0,
+        bar_inner_margin: 8.0,
+        bar_outer_margin: 2.0,
+        ..egui::style::ScrollStyle::solid()
+    };
     ctx.set_global_style(style);
 }
 
@@ -999,11 +1032,8 @@ impl InfoApp {
             ctx.request_repaint();
         });
     }
-}
-
-impl eframe::App for InfoApp {
     #[allow(clippy::too_many_lines)]
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn render(&mut self, ui: &mut egui::Ui) -> f32 {
         let ctx = ui.ctx().clone();
 
         let (busy, status_error, should_reload, preview) =
@@ -1067,6 +1097,7 @@ impl eframe::App for InfoApp {
                 });
             });
 
+        let mut scroll_offset_y = 0.0;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
@@ -1083,107 +1114,134 @@ impl eframe::App for InfoApp {
                 });
                 ui.add_space(12.0);
 
-                // Preview frame (full width, centered image for any aspect ratio)
-                let preview_w = ui.available_width();
-                let inner_w = (preview_w - 18.0).max(200.0);
-                let preview_h = (inner_w * 9.0 / 16.0).min(300.0);
-                egui::Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(8))
+                let scroll_id = ("info_scroll", self.loaded_id.as_deref().unwrap_or("none"));
+                let scroll_out = egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        if let Some(tex) = &self.texture {
-                            ui.vertical_centered(|ui| {
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .max_size(Vec2::new(inner_w, preview_h))
-                                        .corner_radius(CornerRadius::same(8)),
-                                );
+                        // Preview frame (full width, centered image for any aspect ratio)
+                        let preview_w = ui.available_width();
+                        let inner_w = (preview_w - 18.0).max(200.0);
+                        let preview_h = (inner_w * 9.0 / 16.0).min(300.0);
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                if let Some(tex) = &self.texture {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .max_size(Vec2::new(inner_w, preview_h))
+                                                .corner_radius(CornerRadius::same(8)),
+                                        );
+                                    });
+                                } else {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(inner_w, preview_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(rect, 8.0, BG_ELEVATED);
+                                    let msg = if self.wallpaper.is_some() {
+                                        "Loading preview..."
+                                    } else {
+                                        "No wallpaper applied yet"
+                                    };
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        msg,
+                                        FontId::proportional(15.0),
+                                        TEXT_MUTED,
+                                    );
+                                }
                             });
-                        } else {
-                            let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(inner_w, preview_h),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(rect, 8.0, BG_ELEVATED);
-                            let msg = if self.wallpaper.is_some() {
-                                "Loading preview..."
+
+                        ui.add_space(12.0);
+
+                        // Metadata card (full width)
+                        full_width_card(ui, |ui| {
+                            if let Some(w) = &self.wallpaper {
+                                let title = w
+                                    .title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Untitled Wallpaper");
+                                let is_long = is_long_description(title);
+                                let title_text = if is_long {
+                                    RichText::new(title).size(15.5).color(TEXT_PRIMARY)
+                                } else {
+                                    RichText::new(title).size(19.0).strong().color(TEXT_PRIMARY)
+                                };
+                                ui.label(title_text);
+                                ui.add_space(if is_long { 8.0 } else { 4.0 });
+
+                                if let Some(author) = &w.author {
+                                    ui.label(
+                                        RichText::new(format!("Photo by {author} on Unsplash"))
+                                            .size(14.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+
+                                let applied_fmt =
+                                    DateTime::parse_from_rfc3339(&w.applied_at).map_or_else(
+                                        |_| w.applied_at.clone(),
+                                        |dt| dt.format("%b %d, %Y at %l:%M %p").to_string(),
+                                    );
+                                ui.label(
+                                    RichText::new(format!("Applied: {applied_fmt}"))
+                                        .size(13.5)
+                                        .color(TEXT_MUTED),
+                                );
+
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(url) = &w.url
+                                        && secondary_button(ui, "View on Unsplash", 148.0).clicked()
+                                    {
+                                        let _ = open::that(url);
+                                    }
+                                    if secondary_button(ui, "Open Wallpapers Folder", 180.0)
+                                        .clicked()
+                                        && let Ok(data_dir) = AppData::get_data_dir()
+                                    {
+                                        let _ = open::that(data_dir.join("wallpapers"));
+                                    }
+                                });
                             } else {
-                                "No wallpaper applied yet"
-                            };
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                msg,
-                                FontId::proportional(15.0),
-                                TEXT_MUTED,
-                            );
-                        }
-                    });
-
-                ui.add_space(12.0);
-
-                // Metadata card (full width)
-                full_width_card(ui, |ui| {
-                    if let Some(w) = &self.wallpaper {
-                        let title = w
-                            .title
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("Untitled Wallpaper");
-                        ui.label(RichText::new(title).size(19.0).strong().color(TEXT_PRIMARY));
-                        ui.add_space(4.0);
-
-                        if let Some(author) = &w.author {
-                            ui.label(
-                                RichText::new(format!("Photo by {author} on Unsplash"))
+                                ui.label(
+                                    RichText::new(
+                                        "No wallpaper in history yet. Click New Wallpaper below to fetch one.",
+                                    )
                                     .size(14.5)
                                     .color(TEXT_MUTED),
-                            );
-                        }
-
-                        let applied_fmt = DateTime::parse_from_rfc3339(&w.applied_at).map_or_else(
-                            |_| w.applied_at.clone(),
-                            |dt| dt.format("%b %d, %Y at %l:%M %p").to_string(),
-                        );
-                        ui.label(
-                            RichText::new(format!("Applied: {applied_fmt}"))
-                                .size(13.5)
-                                .color(TEXT_MUTED),
-                        );
-
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if let Some(url) = &w.url
-                                && secondary_button(ui, "View on Unsplash", 148.0).clicked()
-                            {
-                                let _ = open::that(url);
-                            }
-                            if secondary_button(ui, "Open Wallpapers Folder", 180.0).clicked()
-                                && let Ok(data_dir) = AppData::get_data_dir()
-                            {
-                                let _ = open::that(data_dir.join("wallpapers"));
+                                );
                             }
                         });
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "No wallpaper in history yet. Click New Wallpaper below to fetch one.",
-                            )
-                            .size(14.5)
-                            .color(TEXT_MUTED),
-                        );
-                    }
-                });
 
-                if let Some(err) = status_error {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(err).color(DANGER).size(13.5));
-                }
+                        if let Some(err) = status_error {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(err).color(DANGER).size(13.5));
+                        }
+                    });
+                scroll_offset_y = scroll_out.state.clamped_offset().y;
             });
+        scroll_offset_y
     }
+}
+
+impl eframe::App for InfoApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _ = self.render(ui);
+    }
+}
+
+fn is_long_description(text: &str) -> bool {
+    text.chars().count() > 80 || text.contains('\n')
 }
 
 // ============================================================================
@@ -1290,5 +1348,170 @@ mod tests {
         assert_eq!(UiPage::from_str_arg("INFO"), Some(UiPage::Info));
         assert_eq!(UiPage::from_str_arg("about"), Some(UiPage::About));
         assert_eq!(UiPage::from_str_arg("unknown"), None);
+    }
+
+    #[test]
+    fn test_is_long_description() {
+        assert!(!is_long_description("mountain with fog"));
+        assert!(!is_long_description("A".repeat(80).as_str()));
+        assert!(is_long_description("A".repeat(81).as_str()));
+        assert!(is_long_description("Line one\nLine two"));
+    }
+
+    #[test]
+    fn test_info_window_scrolls_long_description() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+
+        let long_desc = "It is a breathtaking landscape that you can see from the Explore hotel in the middle of Torres del Paine.\n\
+            Those are two lies! It is actually not at the end of the world when you get accustomed to Patagonia.\n\
+            The next lie is that you will see wonderful nature. This is a huge understatement! It is an utterly breathtaking, mindboggling experience, especially with a blue sky.";
+
+        let shared = Arc::new(Mutex::new(InfoShared {
+            busy: false,
+            status_error: None,
+            pending_preview: None,
+            needs_reload: false,
+        }));
+        let mut app = InfoApp {
+            ctx: ctx.clone(),
+            wallpaper: Some(Wallpaper {
+                id: "long_desc_test".to_string(),
+                filename: "missing.jpg".to_string(),
+                applied_at: "2026-12-08T19:37:44Z".to_string(),
+                title: Some(long_desc.to_string()),
+                author: Some("Kurt Cotoaga".to_string()),
+                url: Some("https://unsplash.com/photos/example".to_string()),
+            }),
+            season: Season::Winter,
+            mood: Mood::Dark,
+            texture: None,
+            loaded_id: Some("long_desc_test".to_string()),
+            shared,
+        };
+
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 690.0));
+
+        // Frame 1: initial layout + hover inside the scroll area
+        let mut input1 = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        input1
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(300.0, 350.0)));
+        let mut initial_offset_y = 0.0_f32;
+        let mut out1 = ctx.run_ui(input1, |ui| {
+            initial_offset_y = app.render(ui);
+        });
+        out1.textures_delta.clear();
+        assert!(
+            initial_offset_y.abs() < f32::EPSILON,
+            "Expected initial scroll offset to be 0, got {initial_offset_y}"
+        );
+
+        // Frame 2: scroll down via mouse wheel
+        let mut input2 = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        input2
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(300.0, 350.0)));
+        input2.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        let mut out2 = ctx.run_ui(input2, |ui| {
+            let _ = app.render(ui);
+        });
+        out2.textures_delta.clear();
+
+        // Frame 3: render settled state and verify scroll area moved
+        let input3 = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        let mut final_offset_y = 0.0_f32;
+        let mut out3 = ctx.run_ui(input3, |ui| {
+            final_offset_y = app.render(ui);
+        });
+        out3.textures_delta.clear();
+
+        assert!(
+            final_offset_y > 0.0,
+            "Expected Info ScrollArea to scroll down on MouseWheel, got offset.y={final_offset_y}"
+        );
+    }
+
+    #[test]
+    fn test_info_window_short_title_fits_without_scrolling() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+
+        let shared = Arc::new(Mutex::new(InfoShared {
+            busy: false,
+            status_error: None,
+            pending_preview: None,
+            needs_reload: false,
+        }));
+        let mut app = InfoApp {
+            ctx: ctx.clone(),
+            wallpaper: Some(Wallpaper {
+                id: "short_desc_test".to_string(),
+                filename: "missing.jpg".to_string(),
+                applied_at: "2026-12-06T10:11:16Z".to_string(),
+                title: Some("Mountain with fog".to_string()),
+                author: Some("Fabrizio Conti".to_string()),
+                url: Some("https://unsplash.com/photos/example".to_string()),
+            }),
+            season: Season::Winter,
+            mood: Mood::Dark,
+            texture: None,
+            loaded_id: Some("short_desc_test".to_string()),
+            shared,
+        };
+
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 690.0));
+
+        let mut input1 = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        input1
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(300.0, 350.0)));
+        let mut out1 = ctx.run_ui(input1, |ui| {
+            let _ = app.render(ui);
+        });
+        out1.textures_delta.clear();
+
+        let mut input2 = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        input2
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(300.0, 350.0)));
+        input2.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        let mut offset_y = 0.0_f32;
+        let mut out2 = ctx.run_ui(input2, |ui| {
+            offset_y = app.render(ui);
+        });
+        out2.textures_delta.clear();
+
+        assert!(
+            offset_y.abs() < f32::EPSILON,
+            "Short title should fit without needing scroll, got offset.y={offset_y}"
+        );
     }
 }
