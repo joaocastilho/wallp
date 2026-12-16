@@ -37,6 +37,15 @@ cargo check --all-targets
 cargo run --release
 ```
 
+### Local Rebuild & Relaunch (Required After Finishing Any Change)
+
+Whenever finishing a code or asset change locally on Windows, **always** rebuild and relaunch the installed tray binary properly before concluding:
+
+1. Build the release binary: `cargo build --release`
+2. Stop any running `wallp` process(es) and copy `target\release\wallp.exe` to `%LOCALAPPDATA%\wallp\wallp.exe`.
+3. Relaunch `%LOCALAPPDATA%\wallp\wallp.exe` as a **persistent background daemon** so it stays alive in the system tray after the command returns (for example, `Start-Process -FilePath "$env:LOCALAPPDATA\wallp\wallp.exe" -WindowStyle Hidden -Wait` launched with `IsDaemon: true`, never a short-lived shell call whose job object kills child processes on exit).
+4. Verify in a separate follow-up check that `wallp` is still running in the user's interactive session (`SessionId >= 1`) and logged `wallp started` in `%LOCALAPPDATA%\wallp\wallp.log.*`.
+
 ---
 
 ## Testing & Linting

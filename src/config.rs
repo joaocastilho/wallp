@@ -77,6 +77,8 @@ pub struct State {
     pub last_run_at: String, // ISO-8601
     pub current_wallpaper_id: Option<String>,
     pub current_history_index: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub window_sizes: std::collections::BTreeMap<String, [f32; 2]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -120,6 +122,7 @@ impl Default for State {
             last_run_at: chrono::Utc::now().to_rfc3339(),
             current_wallpaper_id: None,
             current_history_index: 0,
+            window_sizes: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -201,20 +204,30 @@ impl AppData {
         anyhow::bail!("Binary directory only applicable on Linux")
     }
 
+    /// Load configuration from the default config path.
     ///
     /// # Errors
     ///
     /// Returns an error if the config file cannot be read or parsed.
     pub fn load() -> anyhow::Result<Self> {
         let path = Self::get_config_path()?;
+        Self::load_from(&path)
+    }
 
+    /// Load configuration from a specific path, returning defaults if the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read or parsed.
+    pub fn load_from(path: &std::path::Path) -> anyhow::Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
 
-        let content = fs::read_to_string(&path).context("Failed to read wallp.json")?;
+        let content = fs::read_to_string(path).context("Failed to read wallp.json")?;
+        let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
 
-        let data: Self = serde_json::from_str(&content).context("Failed to parse wallp.json")?;
+        let data: Self = serde_json::from_str(clean).context("Failed to parse wallp.json")?;
 
         Ok(data)
     }

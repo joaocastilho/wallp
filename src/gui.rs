@@ -25,6 +25,8 @@ const ACCENT_HOVER: Color32 = Color32::from_rgb(129, 140, 248);
 const ACCENT_SOFT_BG: Color32 = Color32::from_rgb(33, 38, 66);
 const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153);
 const DANGER: Color32 = Color32::from_rgb(251, 113, 133);
+const DANGER_BG: Color32 = Color32::from_rgb(55, 22, 32);
+const DANGER_TEXT: Color32 = Color32::from_rgb(254, 205, 211);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiPage {
@@ -43,6 +45,57 @@ impl UiPage {
             _ => None,
         }
     }
+
+    #[must_use]
+    const fn storage_key(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Info => "info",
+            Self::About => "about",
+        }
+    }
+
+    #[must_use]
+    const fn window_spec(self) -> (&'static str, [f32; 2], [f32; 2]) {
+        match self {
+            Self::Setup => ("Wallp - Settings", [640.0, 760.0], [540.0, 560.0]),
+            Self::Info => ("Wallp - Current Wallpaper", [600.0, 690.0], [500.0, 560.0]),
+            Self::About => ("About Wallp", [440.0, 515.0], [400.0, 490.0]),
+        }
+    }
+}
+
+const MAX_SAVED_WINDOW_DIM: f32 = 10_000.0;
+
+#[must_use]
+fn resolve_initial_window_size(page: UiPage, saved: Option<[f32; 2]>) -> [f32; 2] {
+    let (_, default_size, min_size) = page.window_spec();
+    match saved {
+        Some([w, h]) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => [
+            w.clamp(min_size[0], MAX_SAVED_WINDOW_DIM),
+            h.clamp(min_size[1], MAX_SAVED_WINDOW_DIM),
+        ],
+        _ => default_size,
+    }
+}
+
+fn persist_window_size_in(path: &std::path::Path, page: UiPage, size: [f32; 2]) -> Result<()> {
+    let (_, _, min_size) = page.window_spec();
+    let clamped = [
+        size[0].round().clamp(min_size[0], MAX_SAVED_WINDOW_DIM),
+        size[1].round().clamp(min_size[1], MAX_SAVED_WINDOW_DIM),
+    ];
+    let mut data = AppData::load_from(path)?;
+    data.state
+        .window_sizes
+        .insert(page.storage_key().to_string(), clamped);
+    data.save_to(path)
+}
+
+fn persist_window_size(page: UiPage, size: [f32; 2]) {
+    if let Ok(path) = AppData::get_config_path() {
+        let _ = persist_window_size_in(&path, page, size);
+    }
 }
 
 /// Launch a native cross-platform GUI window for Setup, Info, or About.
@@ -51,14 +104,26 @@ impl UiPage {
 ///
 /// Returns an error if the native GUI window fails to initialize.
 pub fn run(page: UiPage) -> Result<()> {
-    let (title, size, min_size) = match page {
-        UiPage::Setup => ("Wallp - Settings", [640.0, 760.0], [540.0, 560.0]),
-        UiPage::Info => ("Wallp - Current Wallpaper", [600.0, 690.0], [500.0, 560.0]),
-        UiPage::About => ("About Wallp", [440.0, 515.0], [400.0, 490.0]),
+    let (title, default_size, min_size) = page.window_spec();
+    let screenshot_mode = std::env::var("WALLP_SCREENSHOT_PATH")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    let saved_size = if screenshot_mode.is_some() {
+        None
+    } else {
+        AppData::load()
+            .ok()
+            .and_then(|d| d.state.window_sizes.get(page.storage_key()).copied())
+    };
+    let initial_size = if screenshot_mode.is_some() {
+        default_size
+    } else {
+        resolve_initial_window_size(page, saved_size)
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size(size)
+        .with_inner_size(initial_size)
         .with_min_inner_size(min_size);
 
     if let Some(icon) = load_window_icon() {
@@ -79,12 +144,20 @@ pub fn run(page: UiPage) -> Result<()> {
             apply_theme(&cc.egui_ctx);
             let inner: Box<dyn eframe::App> = match page {
                 UiPage::Setup => Box::new(SetupApp::new()),
-                UiPage::Info => Box::new(InfoApp::new(cc.egui_ctx.clone())),
+                UiPage::Info => {
+                    let app = InfoApp::new(cc.egui_ctx.clone());
+                    if screenshot_mode.is_some()
+                        && let Ok(err) = std::env::var("WALLP_SCREENSHOT_ERROR")
+                        && !err.is_empty()
+                        && let Ok(mut guard) = app.shared.lock()
+                    {
+                        guard.status_error = Some(err);
+                    }
+                    Box::new(app)
+                }
                 UiPage::About => Box::new(AboutApp::new(&cc.egui_ctx)),
             };
-            if let Ok(screenshot_path) = std::env::var("WALLP_SCREENSHOT_PATH")
-                && !screenshot_path.is_empty()
-            {
+            if let Some(screenshot_path) = screenshot_mode {
                 let delay_frames = if page == UiPage::Info { 70 } else { 5 };
                 let scroll_y = std::env::var("WALLP_SCREENSHOT_SCROLL")
                     .ok()
@@ -99,10 +172,73 @@ pub fn run(page: UiPage) -> Result<()> {
                     requested: false,
                 }));
             }
-            Ok(inner)
+            Ok(Box::new(WindowSizeTracker {
+                inner,
+                page,
+                min_size,
+                initial_size,
+                last_size: None,
+                saved_on_close: false,
+            }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI window: {e}"))
+}
+
+struct WindowSizeTracker {
+    inner: Box<dyn eframe::App>,
+    page: UiPage,
+    min_size: [f32; 2],
+    initial_size: [f32; 2],
+    last_size: Option<[f32; 2]>,
+    saved_on_close: bool,
+}
+
+impl WindowSizeTracker {
+    fn flush_size(&mut self) {
+        if self.saved_on_close {
+            return;
+        }
+        if let Some(size) = self.last_size {
+            let changed = (size[0] - self.initial_size[0]).abs() > 0.5
+                || (size[1] - self.initial_size[1]).abs() > 0.5;
+            if changed {
+                self.saved_on_close = true;
+                persist_window_size(self.page, size);
+            }
+        }
+    }
+}
+
+impl eframe::App for WindowSizeTracker {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.inner.ui(ui, frame);
+        let (inner_size, minimized, close_requested) = ui.ctx().input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect.map(|r| r.size()),
+                vp.minimized.unwrap_or(false),
+                vp.close_requested(),
+            )
+        });
+        let size = inner_size.unwrap_or_else(|| ui.ctx().content_rect().size());
+        if !minimized
+            && size.x.is_finite()
+            && size.y.is_finite()
+            && size.x >= self.min_size[0] - 1.0
+            && size.y >= self.min_size[1] - 1.0
+        {
+            self.last_size = Some([size.x.round(), size.y.round()]);
+        }
+        if close_requested {
+            self.flush_size();
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.flush_size();
+        self.inner.on_exit(gl);
+    }
 }
 
 struct ScreenshotWrapper {
@@ -1114,49 +1250,90 @@ impl InfoApp {
                 });
                 ui.add_space(12.0);
 
+                let outer_w = ui.available_width();
+                // Compute preview height from the outer panel width (before ScrollArea) so
+                // showing/hiding the vertical scrollbar never shrinks the preview height and
+                // triggers a ScrollArea layout oscillation loop.
+                let preview_h = ((outer_w - 18.0).max(200.0) * 9.0 / 16.0)
+                    .min(420.0)
+                    .round();
+
+                if let Some(err) = status_error {
+                    egui::Frame::new()
+                        .fill(DANGER_BG)
+                        .stroke(Stroke::new(1.0, DANGER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width((outer_w - 26.0).max(200.0));
+                            ui.label(RichText::new(err).color(DANGER_TEXT).size(13.5));
+                        });
+                    ui.add_space(10.0);
+                }
+
                 let scroll_id = ("info_scroll", self.loaded_id.as_deref().unwrap_or("none"));
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Preview frame (full width, centered image for any aspect ratio)
+                        // Preview frame (full width, fixed height, centered image for any aspect ratio)
                         let preview_w = ui.available_width();
                         let inner_w = (preview_w - 18.0).max(200.0);
-                        let preview_h = (inner_w * 9.0 / 16.0).min(300.0);
                         egui::Frame::new()
                             .fill(BG_CARD)
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
-                                ui.set_width(inner_w);
-                                if let Some(tex) = &self.texture {
-                                    ui.vertical_centered(|ui| {
-                                        ui.add(
-                                            egui::Image::new(tex)
-                                                .max_size(Vec2::new(inner_w, preview_h))
-                                                .corner_radius(CornerRadius::same(8)),
-                                        );
-                                    });
-                                } else {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(inner_w, preview_h),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(rect, 8.0, BG_ELEVATED);
-                                    let msg = if self.wallpaper.is_some() {
-                                        "Loading preview..."
-                                    } else {
-                                        "No wallpaper applied yet"
-                                    };
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        msg,
-                                        FontId::proportional(15.0),
-                                        TEXT_MUTED,
-                                    );
-                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, preview_h),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_size(Vec2::new(inner_w, preview_h));
+                                        if let Some(tex) = &self.texture {
+                                            let tex_size = tex.resolution_vec2();
+                                            let fitted = if tex_size.x > 0.0 && tex_size.y > 0.0 {
+                                                let scale = (inner_w / tex_size.x)
+                                                    .min(preview_h / tex_size.y)
+                                                    .min(1.0);
+                                                Vec2::new(
+                                                    (tex_size.x * scale).round(),
+                                                    (tex_size.y * scale).round(),
+                                                )
+                                            } else {
+                                                Vec2::new(inner_w, preview_h)
+                                            };
+                                            let pad_y =
+                                                ((preview_h - fitted.y) * 0.5).max(0.0).floor();
+                                            if pad_y > 0.0 {
+                                                ui.add_space(pad_y);
+                                            }
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(fitted)
+                                                    .corner_radius(CornerRadius::same(8)),
+                                            );
+                                        } else {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(inner_w, preview_h),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(rect, 8.0, BG_ELEVATED);
+                                            let msg = if self.wallpaper.is_some() {
+                                                "Loading preview..."
+                                            } else {
+                                                "No wallpaper applied yet"
+                                            };
+                                            ui.painter().text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                msg,
+                                                FontId::proportional(15.0),
+                                                TEXT_MUTED,
+                                            );
+                                        }
+                                    },
+                                );
                             });
 
                         ui.add_space(12.0);
@@ -1222,11 +1399,6 @@ impl InfoApp {
                                 );
                             }
                         });
-
-                        if let Some(err) = status_error {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(err).color(DANGER).size(13.5));
-                        }
                     });
                 scroll_offset_y = scroll_out.state.clamped_offset().y;
             });
@@ -1271,11 +1443,7 @@ impl eframe::App for AboutApp {
                     ui.add_space(8.0);
 
                     if let Some(tex) = &self.icon_texture {
-                        ui.add(
-                            egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(76.0))
-                                .corner_radius(CornerRadius::same(18)),
-                        );
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(76.0)));
                         ui.add_space(14.0);
                     }
 
@@ -1513,5 +1681,161 @@ mod tests {
             offset_y.abs() < f32::EPSILON,
             "Short title should fit without needing scroll, got offset.y={offset_y}"
         );
+    }
+
+    #[test]
+    fn test_resolve_initial_window_size_clamps_and_falls_back() {
+        assert_eq!(
+            resolve_initial_window_size(UiPage::Info, None),
+            [600.0, 690.0]
+        );
+        assert_eq!(
+            resolve_initial_window_size(UiPage::Info, Some([820.0, 740.0])),
+            [820.0, 740.0]
+        );
+        // Below min_size clamps up to min_size
+        assert_eq!(
+            resolve_initial_window_size(UiPage::Info, Some([200.0, 100.0])),
+            [500.0, 560.0]
+        );
+        // Invalid values fall back to default
+        assert_eq!(
+            resolve_initial_window_size(UiPage::Info, Some([f32::NAN, 700.0])),
+            [600.0, 690.0]
+        );
+        assert_eq!(
+            resolve_initial_window_size(UiPage::Info, Some([-10.0, 700.0])),
+            [600.0, 690.0]
+        );
+    }
+
+    #[test]
+    fn test_persist_window_size_roundtrip_preserves_other_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallp.json");
+
+        let mut initial = AppData::default();
+        initial.config.unsplash_access_key = "secret_key".to_string();
+        initial.state.current_wallpaper_id = Some("abc123".to_string());
+        initial.save_to(&path).unwrap();
+
+        persist_window_size_in(&path, UiPage::Info, [760.4, 812.6]).unwrap();
+        persist_window_size_in(&path, UiPage::Setup, [700.0, 820.0]).unwrap();
+
+        let reloaded = AppData::load_from(&path).unwrap();
+        assert_eq!(reloaded.config.unsplash_access_key, "secret_key");
+        assert_eq!(
+            reloaded.state.current_wallpaper_id.as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            reloaded.state.window_sizes.get("info").copied(),
+            Some([760.0, 813.0])
+        );
+        assert_eq!(
+            reloaded.state.window_sizes.get("setup").copied(),
+            Some([700.0, 820.0])
+        );
+    }
+
+    #[test]
+    fn test_persist_window_size_does_not_overwrite_unparseable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallp.json");
+        let original = "{ not valid json";
+        std::fs::write(&path, original).unwrap();
+
+        let res = persist_window_size_in(&path, UiPage::Info, [750.0, 800.0]);
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn test_load_from_handles_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallp.json");
+        let mut initial = AppData::default();
+        initial.config.unsplash_access_key = "bom_key".to_string();
+        let json = serde_json::to_string_pretty(&initial).unwrap();
+        std::fs::write(&path, format!("\u{feff}{json}")).unwrap();
+
+        let loaded = AppData::load_from(&path).unwrap();
+        assert_eq!(loaded.config.unsplash_access_key, "bom_key");
+    }
+
+    #[test]
+    fn test_info_window_no_scrollbar_oscillation() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let shared_tex = ctx.load_texture(
+            "osc_preview",
+            egui::ColorImage::filled([1120, 630], Color32::from_rgb(30, 40, 60)),
+            egui::TextureOptions::LINEAR,
+        );
+
+        let mut sim_time = 0.0_f64;
+        for (label, with_error, with_texture) in [
+            ("error_no_texture", true, false),
+            ("error_with_texture", true, true),
+            ("no_error_with_texture", false, true),
+        ] {
+            for height in (560_u16..=760).step_by(2) {
+                let id = format!("osc_{label}_{height}");
+                let shared = Arc::new(Mutex::new(InfoShared {
+                    busy: false,
+                    status_error: with_error.then(|| {
+                        "Unsplash Access Key is missing. Run 'wallp setup' to configure."
+                            .to_string()
+                    }),
+                    pending_preview: None,
+                    needs_reload: false,
+                }));
+                let mut app = InfoApp {
+                    ctx: ctx.clone(),
+                    wallpaper: Some(Wallpaper {
+                        id: id.clone(),
+                        filename: "missing.jpg".to_string(),
+                        applied_at: "2026-12-16T07:10:42Z".to_string(),
+                        title: Some("Northern Lights above the mountains".to_string()),
+                        author: Some("Nicolas Lafargue".to_string()),
+                        url: Some("https://unsplash.com/photos/example".to_string()),
+                    }),
+                    season: Season::Winter,
+                    mood: Mood::Bright,
+                    texture: with_texture.then(|| shared_tex.clone()),
+                    loaded_id: Some(id),
+                    shared,
+                };
+
+                let screen_rect = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(600.0, f32::from(height)),
+                );
+
+                // Run 25 frames at 60 FPS so any scrollbar animation finishes if stable
+                let mut last_repaint_delay = std::time::Duration::MAX;
+                for _ in 0..25_u32 {
+                    sim_time += 1.0 / 60.0;
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        time: Some(sim_time),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let _ = app.render(ui);
+                    });
+                    out.textures_delta.clear();
+                    last_repaint_delay = out
+                        .viewport_output
+                        .get(&egui::ViewportId::ROOT)
+                        .map_or(std::time::Duration::MAX, |vp| vp.repaint_delay);
+                }
+
+                assert!(
+                    last_repaint_delay > std::time::Duration::from_millis(100),
+                    "Layout oscillation detected for case '{label}' at 600x{height}: still requesting immediate repaint ({last_repaint_delay:?}) after 25 frames"
+                );
+            }
+        }
     }
 }
