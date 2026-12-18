@@ -1,10 +1,10 @@
-use crate::config::{AppData, Hemisphere, Mood};
+use crate::config::{AppData, Hemisphere, Mood, Orientation, SearchQuery, SortBy};
 use crate::manager;
 use crate::selector::{self, Season};
 use anyhow::{Context, Result};
 use chrono::DateTime;
 pub use clap::{Parser, Subcommand};
-use dialoguer::{Confirm, Input, MultiSelect};
+use dialoguer::{Confirm, Input, MultiSelect, Select};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,19 @@ pub enum Commands {
         #[arg(long)]
         mood: Option<String>,
     },
+    /// configure Unsplash search queries (with orientation and sort order)
+    Search {
+        /// action: "add", "remove", "clear", or "list" (default: list)
+        action: Option<String>,
+        /// search query string, Unsplash search URL, or index/query to remove
+        query: Option<String>,
+        /// photo orientation ("landscape", "portrait", "squarish", "any")
+        #[arg(long)]
+        orientation: Option<String>,
+        /// sort order ("relevant", "latest", "curated")
+        #[arg(long = "sort")]
+        sort: Option<String>,
+    },
     /// configure lockscreen wallpaper
     Lockscreen {
         /// enable lockscreen (e.g., "on", "off", "status")
@@ -117,6 +130,7 @@ impl Commands {
             Self::Status | Self::List | Self::Settings | Self::Folder | Self::Config => 1,
             Self::Setup
             | Self::Seasonal { .. }
+            | Self::Search { .. }
             | Self::Uninstall
             | Self::Lockscreen { .. }
             | Self::Ui { .. } => 2,
@@ -149,6 +163,12 @@ impl Commands {
                         hemisphere: None,
                         ratio: None,
                         mood: None,
+                    },
+                    "search" => Self::Search {
+                        action: None,
+                        query: None,
+                        orientation: None,
+                        sort: None,
                     },
                     "lockscreen" => Self::Lockscreen {
                         action: None,
@@ -329,6 +349,54 @@ pub fn is_autostart_enabled() -> bool {
     auto.is_ok_and(|a| a.is_enabled().unwrap_or(false))
 }
 
+fn prompt_new_search_query() -> Result<Option<SearchQuery>> {
+    let raw_input: String = Input::new()
+        .with_prompt("Search query (e.g. oled 4k wallpaper, or Unsplash search URL)")
+        .allow_empty(true)
+        .interact()
+        .context("Failed to get search query")?;
+
+    let Some((query, parsed_ori, parsed_sort)) = SearchQuery::parse_raw_input(&raw_input) else {
+        return Ok(None);
+    };
+
+    let orientations = [
+        Orientation::Landscape,
+        Orientation::Portrait,
+        Orientation::Squarish,
+        Orientation::Any,
+    ];
+    let ori_labels: Vec<&str> = orientations.iter().map(|o| o.label()).collect();
+    let default_ori_idx = parsed_ori
+        .and_then(|o| orientations.iter().position(|x| *x == o))
+        .unwrap_or(0);
+    let ori_idx = Select::new()
+        .with_prompt("Orientation")
+        .items(&ori_labels)
+        .default(default_ori_idx)
+        .interact()
+        .context("Failed to select orientation")?;
+
+    let sort_options = [SortBy::Relevant, SortBy::Latest, SortBy::Curated];
+    let sort_labels: Vec<&str> = sort_options.iter().map(|s| s.label()).collect();
+    let default_sort_idx = parsed_sort
+        .and_then(|s| sort_options.iter().position(|x| *x == s))
+        .unwrap_or(0);
+    let sort_idx = Select::new()
+        .with_prompt("Sort by")
+        .items(&sort_labels)
+        .default(default_sort_idx)
+        .interact()
+        .context("Failed to select sort order")?;
+
+    Ok(Some(SearchQuery {
+        query,
+        orientation: orientations[ori_idx],
+        sort_by: sort_options[sort_idx],
+        enabled: true,
+    }))
+}
+
 /// Runs the interactive setup wizard.
 ///
 /// # Errors
@@ -486,6 +554,66 @@ pub fn setup_wizard() -> Result<()> {
         }
     }
 
+    // Search Queries selection / addition
+    println!();
+    println!("🔍 Search Queries (optional - use instead of or alongside collections)");
+    let mut updated_search_queries = app_data.config.search_queries.clone();
+    let mut should_add_queries = if updated_search_queries.is_empty() {
+        Confirm::new()
+            .with_prompt("Add an Unsplash search query?")
+            .default(false)
+            .interact()
+            .context("Failed to confirm search query addition")?
+    } else {
+        let mut q_items: Vec<String> = updated_search_queries
+            .iter()
+            .map(|q| {
+                format!(
+                    "{} ({} · {})",
+                    q.query,
+                    q.orientation.label(),
+                    q.sort_by.label()
+                )
+            })
+            .collect();
+        let add_query_idx = q_items.len();
+        q_items.push("[+] Add search query".to_string());
+
+        let mut q_defaults: Vec<bool> = updated_search_queries.iter().map(|q| q.enabled).collect();
+        q_defaults.push(false);
+
+        println!("Select active search queries (Space to toggle, Enter to confirm):");
+        let selected_q = MultiSelect::new()
+            .items(&q_items)
+            .defaults(&q_defaults)
+            .interact()
+            .context("Failed to select search queries")?;
+
+        for (idx, sq) in updated_search_queries.iter_mut().enumerate() {
+            sq.enabled = selected_q.contains(&idx);
+        }
+        selected_q.contains(&add_query_idx)
+    };
+
+    while should_add_queries {
+        if let Some(sq) = prompt_new_search_query()? {
+            if let Some(existing) = updated_search_queries.iter_mut().find(|q| {
+                q.query.eq_ignore_ascii_case(&sq.query)
+                    && q.orientation == sq.orientation
+                    && q.sort_by == sq.sort_by
+            }) {
+                existing.enabled = true;
+            } else {
+                updated_search_queries.push(sq);
+            }
+        }
+        should_add_queries = Confirm::new()
+            .with_prompt("Add another search query?")
+            .default(false)
+            .interact()
+            .context("Failed to confirm adding another search query")?;
+    }
+
     // Retention prompt
     let default_retention = app_data
         .config
@@ -600,6 +728,7 @@ pub fn setup_wizard() -> Result<()> {
         app_data.config.interval_minutes = interval;
         app_data.config.collections = new_collections;
         app_data.config.custom_collections = updated_custom_collections;
+        app_data.config.search_queries = updated_search_queries;
         app_data.config.retention_days = retention_days;
         app_data.config.lockscreen_enabled = enable_lockscreen;
         app_data.config.lockscreen_collections = lockscreen_collections;
@@ -681,6 +810,7 @@ pub fn setup_wizard() -> Result<()> {
         app_data.config.interval_minutes = interval;
         app_data.config.collections = new_collections;
         app_data.config.custom_collections = updated_custom_collections;
+        app_data.config.search_queries = updated_search_queries;
         app_data.config.retention_days = retention_days;
         app_data.config.lockscreen_enabled = enable_lockscreen;
         app_data.config.lockscreen_collections = lockscreen_collections;
@@ -1333,9 +1463,27 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
 
             println!();
             println!("API Key: {api_key}");
+            println!("Search Queries:");
+            if config.search_queries.is_empty() {
+                println!("  (none)");
+            } else {
+                for sq in &config.search_queries {
+                    let state_suffix = if sq.enabled { "" } else { " [disabled]" };
+                    println!(
+                        "  - \"{}\" ({}, sort: {}){state_suffix}",
+                        sq.query,
+                        sq.orientation.label(),
+                        sq.sort_by.label()
+                    );
+                }
+            }
             println!("Collections:");
-            for line in collection_lines {
-                println!("{line}");
+            if collection_lines.is_empty() {
+                println!("  (none)");
+            } else {
+                for line in collection_lines {
+                    println!("{line}");
+                }
             }
             println!("Update Interval: {interval_str}");
             println!("Retention: {retention_str}");
@@ -1474,6 +1622,137 @@ pub fn handle_command(cmd: &Commands) -> Result<()> {
 
             if changed {
                 data.save()?;
+            }
+        }
+        Commands::Search {
+            action,
+            query,
+            orientation,
+            sort,
+        } => {
+            let mut data = AppData::load()?;
+            match action
+                .as_deref()
+                .unwrap_or("list")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "add" => {
+                    let new_sq = if let Some(raw) = query {
+                        let (parsed_query, url_ori, url_sort) =
+                            SearchQuery::parse_raw_input(raw)
+                                .ok_or_else(|| anyhow::anyhow!("Search query cannot be empty."))?;
+
+                        let final_ori = match orientation {
+                            Some(o) => Orientation::parse_str(o).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Unknown orientation '{o}'. Use 'landscape', 'portrait', 'squarish', or 'any'."
+                                )
+                            })?,
+                            None => url_ori.unwrap_or(Orientation::Landscape),
+                        };
+
+                        let final_sort = match sort {
+                            Some(s) => SortBy::parse_str(s).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Unknown sort order '{s}'. Use 'relevant', 'latest', or 'curated'."
+                                )
+                            })?,
+                            None => url_sort.unwrap_or(SortBy::Relevant),
+                        };
+
+                        SearchQuery {
+                            query: parsed_query,
+                            orientation: final_ori,
+                            sort_by: final_sort,
+                            enabled: true,
+                        }
+                    } else if let Some(sq) = prompt_new_search_query()? {
+                        sq
+                    } else {
+                        println!("Cancelled.");
+                        return Ok(());
+                    };
+
+                    if let Some(existing) = data.config.search_queries.iter_mut().find(|q| {
+                        q.query.eq_ignore_ascii_case(&new_sq.query)
+                            && q.orientation == new_sq.orientation
+                            && q.sort_by == new_sq.sort_by
+                    }) {
+                        existing.enabled = true;
+                    } else {
+                        data.config.search_queries.push(new_sq.clone());
+                    }
+                    data.save()?;
+                    println!(
+                        "✅ Search query added: \"{}\" ({}, sort: {})",
+                        new_sq.query,
+                        new_sq.orientation.label(),
+                        new_sq.sort_by.label()
+                    );
+                }
+                "remove" | "rm" | "delete" => {
+                    let target = query
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Specify a query number or query string to remove (e.g. 'wallp search remove 1')."
+                            )
+                        })?;
+
+                    let removed = if let Ok(num) = target.parse::<usize>()
+                        && num >= 1
+                        && num <= data.config.search_queries.len()
+                    {
+                        Some(data.config.search_queries.remove(num - 1))
+                    } else if let Some(pos) = data
+                        .config
+                        .search_queries
+                        .iter()
+                        .position(|q| q.query.eq_ignore_ascii_case(target))
+                    {
+                        Some(data.config.search_queries.remove(pos))
+                    } else {
+                        None
+                    };
+
+                    if let Some(sq) = removed {
+                        data.save()?;
+                        println!("✅ Removed search query: \"{}\"", sq.query);
+                    } else {
+                        anyhow::bail!("No matching search query found for '{target}'.");
+                    }
+                }
+                "clear" => {
+                    data.config.search_queries.clear();
+                    data.save()?;
+                    println!("✅ All search queries cleared.");
+                }
+                "list" | "status" => {
+                    println!();
+                    println!("Search Queries:");
+                    if data.config.search_queries.is_empty() {
+                        println!("  (none)");
+                    } else {
+                        for (idx, sq) in data.config.search_queries.iter().enumerate() {
+                            let state = if sq.enabled { "" } else { " [disabled]" };
+                            println!(
+                                "  {}. \"{}\" ({}, sort: {}){state}",
+                                idx + 1,
+                                sq.query,
+                                sq.orientation.label(),
+                                sq.sort_by.label()
+                            );
+                        }
+                    }
+                }
+                other => {
+                    anyhow::bail!(
+                        "Unknown search action '{other}'. Use 'add', 'remove', 'clear', or 'list'."
+                    );
+                }
             }
         }
         Commands::Lockscreen {

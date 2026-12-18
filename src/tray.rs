@@ -4,15 +4,41 @@ use crate::scheduler;
 use anyhow::Context;
 use notify_rust::Notification;
 use std::process::ExitCode;
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event::Event;
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{
-    TrayIconBuilder,
+    TrayIconBuilder, TrayIconEvent,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
 };
 
+#[derive(Debug)]
+enum TrayUserEvent {
+    Menu(MenuEvent),
+    Tray(TrayIconEvent),
+}
+
 /// Interval between watchdog checks when restarting the scheduler after a crash.
 const WATCHDOG_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often the tray refreshes its "next update" label and tooltip.
+const TRAY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+static INFO_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETUP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ABOUT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn next_update_text() -> String {
+    AppData::load().map_or_else(
+        |_| "Next update: unknown".to_string(),
+        |d| {
+            format!(
+                "Next update: {}",
+                scheduler::describe_next_run(&d.state.next_run_at, d.state.is_running)
+            )
+        },
+    )
+}
 
 #[allow(clippy::too_many_lines)]
 #[must_use = "returns the process exit code"]
@@ -83,8 +109,16 @@ pub fn run() -> ExitCode {
         })
         .ok(); // If watchdog itself can't spawn, we still run the tray (degraded mode)
 
-    // Create Event Loop
-    let event_loop = EventLoop::new();
+    // Create Event Loop with user events so tray/menu callbacks wake it immediately (0ms latency)
+    let event_loop = EventLoopBuilder::<TrayUserEvent>::with_user_event().build();
+    let menu_proxy = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+        let _ = menu_proxy.send_event(TrayUserEvent::Menu(event));
+    })));
+    let tray_proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        let _ = tray_proxy.send_event(TrayUserEvent::Tray(event));
+    }));
 
     // Menu Construction
     let tray_menu = Menu::new();
@@ -97,17 +131,20 @@ pub fn run() -> ExitCode {
 
     let item_autostart = CheckMenuItem::new("Run at Startup", autostart_enabled, true, None);
     let item_pause = CheckMenuItem::new("Pause Scheduler", !is_running, true, None);
+    let item_next_update = MenuItem::new(next_update_text(), false, None);
     let item_new = MenuItem::new("New Wallpaper", true, None);
     let item_next = MenuItem::new("Next", true, None);
     let item_prev = MenuItem::new("Previous", true, None);
     let item_info = MenuItem::new("Info", true, None);
-    let item_setup = MenuItem::new("Setup", true, None);
+    let item_setup = MenuItem::new("Settings", true, None);
     let item_folder = MenuItem::new("Open Folder", true, None);
     let item_config = MenuItem::new("Open Config", true, None);
     let item_about = MenuItem::new("About", true, None);
     let item_quit = MenuItem::new("Quit", true, None);
 
     if let Err(e) = tray_menu.append_items(&[
+        &item_next_update,
+        &PredefinedMenuItem::separator(),
         &item_new,
         &item_next,
         &item_prev,
@@ -137,9 +174,10 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let _tray_icon = match TrayIconBuilder::new()
+    let tray_icon = match TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_tooltip("Wallp")
+        .with_menu_on_left_click(false)
+        .with_tooltip("Wallp - double-click for settings")
         .with_icon(icon)
         .build()
     {
@@ -151,56 +189,75 @@ pub fn run() -> ExitCode {
     };
 
     // Event Loop (runs forever until exit)
+    let mut last_refresh = std::time::Instant::now();
     let exit_code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        event_loop.run(move |_event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
+        event_loop.run(move |event, _, control_flow| {
+            *control_flow =
+                ControlFlow::WaitUntil(std::time::Instant::now() + TRAY_REFRESH_INTERVAL);
 
-            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Ok(event) = MenuEvent::receiver().try_recv() {
-                    if event.id == item_quit.id() {
+            // Throttle "next update" label and tooltip refreshes to avoid disk/Win32 churn
+            // on every mouse-move or idle wakeup.
+            if last_refresh.elapsed() >= TRAY_REFRESH_INTERVAL {
+                last_refresh = std::time::Instant::now();
+                let next_text = next_update_text();
+                item_next_update.set_text(&next_text);
+                let _ = tray_icon.set_tooltip(Some(format!("Wallp - {next_text}")));
+            }
+
+            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match event {
+                Event::UserEvent(TrayUserEvent::Tray(TrayIconEvent::DoubleClick { .. })) => {
+                    spawn_ui_window(&SETUP_OPEN, "setup");
+                }
+                Event::UserEvent(TrayUserEvent::Menu(menu_event)) => {
+                    if menu_event.id == item_quit.id() {
                         tracing::info!("Quit requested, exiting");
                         *control_flow = ControlFlow::Exit;
-                    } else if event.id == item_next.id() {
+                    } else if menu_event.id == item_next.id() {
                         spawn_oneshot(manager::next);
-                    } else if event.id == item_prev.id() {
+                    } else if menu_event.id == item_prev.id() {
                         spawn_oneshot(manager::prev);
-                    } else if event.id == item_new.id() {
+                    } else if menu_event.id == item_new.id() {
                         spawn_oneshot(manager::new);
-                    } else if event.id == item_info.id() {
-                        static INFO_OPEN: std::sync::atomic::AtomicBool =
-                            std::sync::atomic::AtomicBool::new(false);
+                    } else if menu_event.id == item_info.id() {
                         spawn_ui_window(&INFO_OPEN, "info");
-                    } else if event.id == item_setup.id() {
-                        static SETUP_OPEN: std::sync::atomic::AtomicBool =
-                            std::sync::atomic::AtomicBool::new(false);
+                    } else if menu_event.id == item_setup.id() {
                         spawn_ui_window(&SETUP_OPEN, "setup");
-                    } else if event.id == item_about.id() {
-                        static ABOUT_OPEN: std::sync::atomic::AtomicBool =
-                            std::sync::atomic::AtomicBool::new(false);
+                    } else if menu_event.id == item_about.id() {
                         spawn_ui_window(&ABOUT_OPEN, "about");
-                    } else if event.id == item_folder.id() {
+                    } else if menu_event.id == item_folder.id() {
                         if let Ok(data_dir) = AppData::get_data_dir() {
                             let _ = open::that(data_dir.join("wallpapers"));
                         } else {
                             tracing::error!("Failed to get data directory");
                         }
-                    } else if event.id == item_config.id() {
+                    } else if menu_event.id == item_config.id() {
                         if let Ok(path) = AppData::get_config_path() {
                             let _ = open::that(path);
                         }
-                    } else if event.id == item_pause.id() {
+                    } else if menu_event.id == item_pause.id() {
                         let is_paused = item_pause.is_checked();
                         if let Ok(mut app_data) = AppData::load() {
                             app_data.state.is_running = !is_paused;
                             if let Err(e) = app_data.save() {
                                 tracing::error!("Failed to save scheduler state: {e}");
                                 item_pause.set_checked(!is_paused);
+                            } else {
+                                last_refresh = std::time::Instant::now();
+                                let next_text = format!(
+                                    "Next update: {}",
+                                    scheduler::describe_next_run(
+                                        &app_data.state.next_run_at,
+                                        app_data.state.is_running
+                                    )
+                                );
+                                item_next_update.set_text(&next_text);
+                                let _ = tray_icon.set_tooltip(Some(format!("Wallp - {next_text}")));
                             }
                         } else {
                             tracing::error!("Failed to load config to toggle scheduler state");
                             item_pause.set_checked(!is_paused);
                         }
-                    } else if event.id == item_autostart.id() {
+                    } else if menu_event.id == item_autostart.id() {
                         let is_enabled = item_autostart.is_checked();
                         let result = std::env::current_exe()
                             .map(|exe| crate::cli::normalize_path_for_registry(&exe))
@@ -222,6 +279,7 @@ pub fn run() -> ExitCode {
                         }
                     }
                 }
+                _ => {}
             })) {
                 tracing::error!("Panic in menu event handler: {e:?}");
             }

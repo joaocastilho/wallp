@@ -1,4 +1,4 @@
-use crate::config::{AppData, Wallpaper};
+use crate::config::{AppData, Orientation, SearchQuery, Wallpaper};
 use crate::selector::{self, Season, SelectionContext};
 use crate::unsplash::UnsplashClient;
 use anyhow::Result;
@@ -187,6 +187,126 @@ async fn set_wallpaper_from_history(app_data: &AppData, wallpaper: &Wallpaper) -
 }
 
 const CANDIDATE_BATCH_SIZE: usize = 15;
+const SEARCH_PAGE_SIZE: usize = 30;
+const MAX_SEARCH_PAGES: u32 = 5;
+
+async fn fetch_from_search_query(
+    client: &UnsplashClient,
+    sq: &SearchQuery,
+    base_ctx: &SelectionContext,
+) -> Result<crate::unsplash::UnsplashPhoto> {
+    let query_ctx = SelectionContext {
+        seasonal_enabled: false,
+        orientation: sq.orientation,
+        sort_by: Some(sq.sort_by),
+        ..base_ctx.clone()
+    };
+
+    tracing::info!(
+        "Searching Unsplash for '{}' (orientation: {}, sort: {})",
+        sq.query,
+        sq.orientation,
+        sq.sort_by
+    );
+
+    // Start on a random page among the first few so results vary between updates
+    // (curated/relevance orderings are otherwise identical every time).
+    let now = Utc::now();
+    let seed = selector::mix_seed(
+        now.timestamp(),
+        now.timestamp_subsec_nanos(),
+        base_ctx.history_ids.len(),
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let start_page = (seed % 3) as u32 + 1;
+    let mut page_order = vec![start_page];
+    page_order.extend((1..=MAX_SEARCH_PAGES).filter(|p| *p != start_page));
+
+    let mut fallback: Option<crate::unsplash::UnsplashPhoto> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for page in page_order {
+        let resp = match client
+            .search_photos(
+                &sq.query,
+                sq.orientation,
+                sq.sort_by,
+                page,
+                SEARCH_PAGE_SIZE,
+            )
+            .await
+        {
+            Ok(r) => r,
+            // Pages past the end of the results are simply empty: try the next page.
+            Err(e) if e.to_string().contains("No photos returned") => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        tracing::debug!(
+            "Search '{}' page {}/{} returned {} of {} total results",
+            sq.query,
+            page,
+            resp.total_pages,
+            resp.results.len(),
+            resp.total
+        );
+
+        if fallback.is_none() {
+            fallback = resp
+                .results
+                .iter()
+                .find(|p| {
+                    !query_ctx.blocked_ids.contains(&p.id) && !query_ctx.history_ids.contains(&p.id)
+                })
+                .cloned();
+        }
+
+        if let Some(photo) = selector::select_best_photo(resp.results, &query_ctx) {
+            return Ok(photo);
+        }
+    }
+
+    fallback.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "No new wallpapers left for search query '{}' (all seen or blocked)",
+                sq.query
+            )
+        })
+    })
+}
+
+async fn fetch_from_collections(
+    client: &UnsplashClient,
+    collections: &[String],
+    ctx: &SelectionContext,
+) -> Result<crate::unsplash::UnsplashPhoto> {
+    let candidates = client
+        .fetch_random_batch(
+            collections,
+            None,
+            Orientation::Landscape,
+            CANDIDATE_BATCH_SIZE,
+        )
+        .await?;
+
+    let fallback = candidates
+        .iter()
+        .find(|p| !ctx.blocked_ids.contains(&p.id))
+        .cloned();
+
+    selector::select_best_photo(candidates, ctx)
+        .or(fallback)
+        .ok_or_else(|| anyhow::anyhow!("All returned wallpapers are blocked"))
+}
+
+enum FetchSource<'a> {
+    SearchQuery(&'a SearchQuery),
+    Collections,
+}
 
 async fn fetch_best_candidate(
     client: &UnsplashClient,
@@ -199,6 +319,8 @@ async fn fetch_best_candidate(
         seasonal_enabled: app_data.config.seasonal_enabled,
         season,
         mood: resolved_mood,
+        orientation: Orientation::Landscape,
+        sort_by: None,
         min_width: app_data.config.min_width,
         history_ids: app_data.history.iter().map(|w| w.id.clone()).collect(),
         blocked_ids: app_data.blocked_ids.iter().cloned().collect(),
@@ -223,7 +345,12 @@ async fn fetch_best_candidate(
         let query = selector::pick_seasonal_query(season, (seed >> 16) as usize);
         tracing::info!("Fetching seasonal batch ({season}) with query: {query}");
         match client
-            .fetch_random_batch(&[], Some(query), CANDIDATE_BATCH_SIZE)
+            .fetch_random_batch(
+                &[],
+                Some(query),
+                Orientation::Landscape,
+                CANDIDATE_BATCH_SIZE,
+            )
             .await
         {
             Ok(candidates) => {
@@ -232,29 +359,52 @@ async fn fetch_best_candidate(
                 }
             }
             Err(e) => {
-                tracing::warn!("Seasonal query fetch failed ({e}); falling back to collections");
+                tracing::warn!(
+                    "Seasonal query fetch failed ({e}); falling back to configured sources"
+                );
             }
         }
     }
 
-    if app_data.config.collections.is_empty() {
+    // Build ordered pool of user-configured sources (each enabled search query + collections pool)
+    let enabled_queries = app_data.config.enabled_search_queries();
+    let mut sources: Vec<FetchSource<'_>> = enabled_queries
+        .into_iter()
+        .map(FetchSource::SearchQuery)
+        .collect();
+    if !app_data.config.collections.is_empty() {
+        sources.push(FetchSource::Collections);
+    }
+
+    if sources.is_empty() {
         anyhow::bail!(
-            "Could not find a suitable seasonal wallpaper and no fallback collections are configured."
+            "Could not find a suitable seasonal wallpaper and no search queries or collections are configured."
         );
     }
 
-    let candidates = client
-        .fetch_random_batch(&app_data.config.collections, None, CANDIDATE_BATCH_SIZE)
-        .await?;
+    #[allow(clippy::cast_possible_truncation)]
+    let start_idx = ((seed >> 24) as usize) % sources.len();
+    let mut last_err: Option<anyhow::Error> = None;
 
-    let fallback_id = candidates
-        .iter()
-        .find(|p| !ctx.blocked_ids.contains(&p.id))
-        .cloned();
+    for offset in 0..sources.len() {
+        let source = &sources[(start_idx + offset) % sources.len()];
+        let attempt = match source {
+            FetchSource::SearchQuery(sq) => fetch_from_search_query(client, sq, &ctx).await,
+            FetchSource::Collections => {
+                fetch_from_collections(client, &app_data.config.collections, &ctx).await
+            }
+        };
 
-    selector::select_best_photo(candidates, &ctx)
-        .or(fallback_id)
-        .ok_or_else(|| anyhow::anyhow!("All returned wallpapers are blocked"))
+        match attempt {
+            Ok(photo) => return Ok(photo),
+            Err(e) => {
+                tracing::warn!("Wallpaper source fetch failed ({e}); trying fallback if available");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to fetch wallpaper from any source")))
 }
 
 async fn fetch_and_set_new(app_data: &mut AppData) -> Result<()> {
@@ -262,8 +412,10 @@ async fn fetch_and_set_new(app_data: &mut AppData) -> Result<()> {
         anyhow::bail!("Unsplash Access Key is missing. Run 'wallp setup' to configure.");
     }
 
-    if app_data.config.collections.is_empty() && !app_data.config.seasonal_enabled {
-        anyhow::bail!("No collections configured. Run 'wallp setup' to add collections.");
+    if !app_data.config.has_any_source() {
+        anyhow::bail!(
+            "No wallpaper sources configured. Run 'wallp setup' to add search queries, collections, or enable seasonal mode."
+        );
     }
 
     let client = UnsplashClient::new(&app_data.config.unsplash_access_key);

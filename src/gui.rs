@@ -1,6 +1,7 @@
 use crate::cli;
-use crate::config::{AppData, Hemisphere, Mood, Wallpaper};
+use crate::config::{AppData, Hemisphere, Mood, Orientation, SearchQuery, SortBy, Wallpaper};
 use crate::manager;
+use crate::scheduler;
 use crate::selector::{self, Season};
 use anyhow::Result;
 use chrono::DateTime;
@@ -109,12 +110,15 @@ pub fn run(page: UiPage) -> Result<()> {
         .ok()
         .filter(|s| !s.is_empty());
 
+    let initial_data = AppData::load().unwrap_or_default();
     let saved_size = if screenshot_mode.is_some() {
         None
     } else {
-        AppData::load()
-            .ok()
-            .and_then(|d| d.state.window_sizes.get(page.storage_key()).copied())
+        initial_data
+            .state
+            .window_sizes
+            .get(page.storage_key())
+            .copied()
     };
     let initial_size = if screenshot_mode.is_some() {
         default_size
@@ -133,6 +137,10 @@ pub fn run(page: UiPage) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
+        persist_window: false,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
 
@@ -143,9 +151,9 @@ pub fn run(page: UiPage) -> Result<()> {
             load_native_font(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
             let inner: Box<dyn eframe::App> = match page {
-                UiPage::Setup => Box::new(SetupApp::new()),
+                UiPage::Setup => Box::new(SetupApp::new(initial_data)),
                 UiPage::Info => {
-                    let app = InfoApp::new(cc.egui_ctx.clone());
+                    let app = InfoApp::new(cc.egui_ctx.clone(), &initial_data);
                     if screenshot_mode.is_some()
                         && let Ok(err) = std::env::var("WALLP_SCREENSHOT_ERROR")
                         && !err.is_empty()
@@ -449,6 +457,62 @@ fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.add_space(6.0);
 }
 
+fn status_pill(ui: &mut egui::Ui, active: bool, text: &str) {
+    let (fill, border, color) = if active {
+        (ACCENT_SOFT_BG, SUCCESS, SUCCESS)
+    } else {
+        (BG_ELEVATED, BORDER_SUBTLE, TEXT_MUTED)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.5).strong().color(color));
+        });
+}
+
+fn card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, active: bool, pill: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(17.0).strong().color(TEXT_PRIMARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            status_pill(ui, active, pill);
+        });
+    });
+    if !subtitle.is_empty() {
+        ui.label(RichText::new(subtitle).size(13.5).color(TEXT_MUTED));
+    }
+    ui.add_space(6.0);
+}
+
+fn group_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).size(12.5).strong().color(ACCENT_HOVER));
+    ui.label(RichText::new(subtitle).size(13.0).color(TEXT_MUTED));
+    ui.add_space(4.0);
+}
+
+fn source_row(ui: &mut egui::Ui, active: bool, name: &str, detail: &str) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(38.0, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(38.0);
+                let (text, color) = if active {
+                    ("ON", SUCCESS)
+                } else {
+                    ("OFF", TEXT_MUTED)
+                };
+                ui.label(RichText::new(text).size(12.5).strong().color(color));
+            },
+        );
+        ui.label(RichText::new(name).size(14.0).strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new(detail).size(13.5).color(TEXT_MUTED));
+    });
+}
+
 fn badge_pill(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(ACCENT_SOFT_BG)
@@ -526,6 +590,10 @@ struct SetupApp {
     custom_collections: Vec<(String, String, bool)>,
     new_custom_id: String,
     new_custom_label: String,
+    search_queries: Vec<SearchQuery>,
+    new_query_input: String,
+    new_query_orientation: Orientation,
+    new_query_sort_by: SortBy,
     retention_mode: RetentionMode,
     retention_days: u64,
     seasonal_enabled: bool,
@@ -536,12 +604,13 @@ struct SetupApp {
     lockscreen_enabled: bool,
     autostart_enabled: bool,
     initial_autostart: bool,
+    next_run_at: String,
+    is_running: bool,
     status: Option<(bool, String)>,
 }
 
 impl SetupApp {
-    fn new() -> Self {
-        let data = AppData::load().unwrap_or_default();
+    fn new(data: AppData) -> Self {
         let cfg = &data.config;
 
         let defaults = cli::default_collections_info();
@@ -578,6 +647,10 @@ impl SetupApp {
             custom_collections,
             new_custom_id: String::new(),
             new_custom_label: String::new(),
+            search_queries: cfg.search_queries.clone(),
+            new_query_input: String::new(),
+            new_query_orientation: Orientation::Landscape,
+            new_query_sort_by: SortBy::Relevant,
             retention_mode,
             retention_days,
             seasonal_enabled: cfg.seasonal_enabled,
@@ -588,11 +661,36 @@ impl SetupApp {
             lockscreen_enabled: cfg.lockscreen_enabled,
             autostart_enabled: autostart,
             initial_autostart: autostart,
+            next_run_at: data.state.next_run_at,
+            is_running: data.state.is_running,
             status: None,
         }
     }
 
+    fn add_pending_search_query(&mut self) {
+        if let Some(parsed) = SearchQuery::from_input(
+            &self.new_query_input,
+            self.new_query_orientation,
+            self.new_query_sort_by,
+        ) {
+            if let Some(existing) = self.search_queries.iter_mut().find(|q| {
+                q.query.eq_ignore_ascii_case(&parsed.query)
+                    && q.orientation == parsed.orientation
+                    && q.sort_by == parsed.sort_by
+            }) {
+                existing.enabled = true;
+            } else {
+                self.search_queries.push(parsed);
+            }
+            self.new_query_input.clear();
+        }
+    }
+
     fn save(&mut self) {
+        if !self.new_query_input.trim().is_empty() {
+            self.add_pending_search_query();
+        }
+
         let trimmed_key = self.access_key.trim().to_string();
         if trimmed_key.is_empty() {
             self.status = Some((false, "Unsplash Access Key is required.".to_string()));
@@ -629,10 +727,15 @@ impl SetupApp {
             }
         }
 
-        if collections.is_empty() && !self.seasonal_enabled {
+        let has_enabled_queries = self
+            .search_queries
+            .iter()
+            .any(|q| q.enabled && !q.query.trim().is_empty());
+
+        if collections.is_empty() && !has_enabled_queries && !self.seasonal_enabled {
             self.status = Some((
                 false,
-                "Enable Seasonal Mode or select at least one collection.".to_string(),
+                "Enable Seasonal Mode or add at least one search query or collection.".to_string(),
             ));
             return;
         }
@@ -644,10 +747,15 @@ impl SetupApp {
         };
 
         let mut app_data = AppData::load().unwrap_or_default();
+        let interval_changed = app_data.config.interval_minutes != interval_minutes;
         app_data.config.unsplash_access_key = trimmed_key;
         app_data.config.interval_minutes = interval_minutes;
         app_data.config.collections = collections;
         app_data.config.custom_collections = custom_list;
+        app_data
+            .config
+            .search_queries
+            .clone_from(&self.search_queries);
         app_data.config.retention_days = retention_days;
         app_data.config.seasonal_enabled = self.seasonal_enabled;
         app_data.config.hemisphere = self.hemisphere;
@@ -655,6 +763,14 @@ impl SetupApp {
         app_data.config.mood = self.mood;
         app_data.config.min_width = self.min_width;
         app_data.config.lockscreen_enabled = self.lockscreen_enabled;
+
+        if interval_changed {
+            #[allow(clippy::cast_possible_wrap)]
+            let next_run = chrono::Utc::now() + chrono::Duration::minutes(interval_minutes as i64);
+            app_data.state.next_run_at = next_run.to_rfc3339();
+        }
+        self.next_run_at.clone_from(&app_data.state.next_run_at);
+        self.is_running = app_data.state.is_running;
 
         if let Err(e) = app_data.save() {
             self.status = Some((false, format!("Failed to save config: {e}")));
@@ -675,6 +791,103 @@ impl SetupApp {
         }
 
         self.status = Some((true, "Settings saved successfully.".to_string()));
+    }
+
+    fn active_query_count(&self) -> usize {
+        self.search_queries
+            .iter()
+            .filter(|q| q.enabled && !q.query.trim().is_empty())
+            .count()
+    }
+
+    fn active_collection_count(&self) -> usize {
+        self.selected_defaults
+            .iter()
+            .filter(|(_, _, checked)| *checked)
+            .count()
+            + self
+                .custom_collections
+                .iter()
+                .filter(|(_, _, checked)| *checked)
+                .count()
+    }
+
+    fn render_overview_card(&self, ui: &mut egui::Ui) {
+        let q_count = self.active_query_count();
+        let c_count = self.active_collection_count();
+        let next_str = scheduler::describe_next_run(&self.next_run_at, self.is_running);
+
+        full_width_card(ui, |ui| {
+            card_header(
+                ui,
+                "Active Setup",
+                "Summary of what is active and when the next wallpaper will be fetched.",
+                self.is_running,
+                if self.is_running {
+                    "Scheduler Running"
+                } else {
+                    "Scheduler Paused"
+                },
+            );
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Next update:").size(14.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(next_str)
+                        .size(14.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+
+            ui.add_space(6.0);
+            let q_detail = if q_count == 0 {
+                "— none enabled".to_string()
+            } else if q_count == 1 {
+                "— 1 active query".to_string()
+            } else {
+                format!("— {q_count} active queries")
+            };
+            source_row(ui, q_count > 0, "Search Queries", &q_detail);
+
+            let c_detail = if c_count == 0 {
+                "— none selected".to_string()
+            } else if c_count == 1 {
+                "— 1 selected".to_string()
+            } else {
+                format!("— {c_count} selected")
+            };
+            source_row(ui, c_count > 0, "Collections", &c_detail);
+
+            let s_detail = if self.seasonal_enabled {
+                let season = Season::current(self.hemisphere);
+                format!("— {}% of fetches ({season})", self.seasonal_ratio)
+            } else {
+                "— disabled".to_string()
+            };
+            source_row(ui, self.seasonal_enabled, "Seasonal", &s_detail);
+
+            ui.add_space(6.0);
+            let mood_label = if self.mood == Mood::Auto {
+                format!("Auto ({})", selector::current_resolved_mood(Mood::Auto))
+            } else {
+                format!("{}", self.mood)
+            };
+            let res_label = match self.min_width {
+                0 => "Any",
+                1920 => "1080p",
+                2560 => "1440p",
+                3840 => "4K",
+                _ => "Custom",
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Ranking filter (applied to every fetch): Mood {mood_label} · Min resolution {res_label}"
+                ))
+                .size(13.0)
+                .color(TEXT_MUTED),
+            );
+        });
     }
 
     fn render_api_card(&mut self, ui: &mut egui::Ui) {
@@ -721,27 +934,22 @@ impl SetupApp {
     fn render_seasonal_card(&mut self, ui: &mut egui::Ui) {
         full_width_card(ui, |ui| {
             let detected = Season::current(self.hemisphere);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Seasonal & Mood")
-                        .size(17.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    badge_pill(ui, &format!("Season: {detected}"));
-                });
-            });
-            ui.label(
-                RichText::new("Match wallpapers to your local season and time of day.")
-                    .size(13.5)
-                    .color(TEXT_MUTED),
+            let pill = if self.seasonal_enabled {
+                format!("Active · {detected}")
+            } else {
+                "Off".to_string()
+            };
+            card_header(
+                ui,
+                "Seasonal",
+                "Optional source: mixes in built-in seasonal queries and filters out off-season scenes.",
+                self.seasonal_enabled,
+                &pill,
             );
-            ui.add_space(6.0);
 
             ui.checkbox(
                 &mut self.seasonal_enabled,
-                RichText::new("Enable seasonal awareness (filters out off-season scenes)")
+                RichText::new("Enable seasonal wallpapers")
                     .size(14.5)
                     .color(TEXT_PRIMARY),
             );
@@ -768,8 +976,19 @@ impl SetupApp {
                     );
                 });
             }
+        });
+    }
 
-            ui.add_space(6.0);
+    fn render_mood_quality_card(&mut self, ui: &mut egui::Ui) {
+        full_width_card(ui, |ui| {
+            card_header(
+                ui,
+                "Mood & Quality",
+                "Ranks candidates from whichever source is fetched — does not pick a separate source.",
+                true,
+                "Always Active",
+            );
+
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Mood").size(14.5).color(TEXT_MUTED));
                 ui.add_space(4.0);
@@ -866,12 +1085,155 @@ impl SetupApp {
         });
     }
 
-    fn render_collections_card(&mut self, ui: &mut egui::Ui) {
+    fn render_search_query_list(&mut self, ui: &mut egui::Ui) {
+        if self.search_queries.is_empty() {
+            return;
+        }
+        let mut to_remove = None;
+        for (idx, sq) in self.search_queries.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut sq.enabled,
+                    RichText::new(&sq.query).size(14.5).color(TEXT_PRIMARY),
+                );
+                egui::Frame::new()
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                sq.orientation.label(),
+                                sq.sort_by.label()
+                            ))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("Remove").color(DANGER).size(13.0))
+                        .clicked()
+                    {
+                        to_remove = Some(idx);
+                    }
+                });
+            });
+        }
+        if let Some(idx) = to_remove {
+            self.search_queries.remove(idx);
+        }
+        ui.add_space(8.0);
+    }
+
+    fn render_search_queries_card(&mut self, ui: &mut egui::Ui) {
+        let active_count = self.active_query_count();
+        let pill = if active_count == 0 {
+            "Off".to_string()
+        } else {
+            format!("Active · {active_count}")
+        };
         full_width_card(ui, |ui| {
-            section_title(
+            card_header(
+                ui,
+                "Search Queries",
+                "Optional source: fetch by Unsplash search terms or pasted search URL.",
+                active_count > 0,
+                &pill,
+            );
+
+            self.render_search_query_list(ui);
+
+            let input_w = ui.available_width();
+            let input_resp = ui.add_sized(
+                [input_w, 34.0],
+                egui::TextEdit::singleline(&mut self.new_query_input)
+                    .hint_text("e.g. oled 4k wallpaper or https://unsplash.com/s/photos/...")
+                    .margin(Margin::symmetric(10, 7)),
+            );
+
+            if input_resp.changed()
+                && self
+                    .new_query_input
+                    .to_ascii_lowercase()
+                    .contains("unsplash.com/s/photos/")
+                && let Some((parsed_query, parsed_ori, parsed_sort)) =
+                    SearchQuery::parse_raw_input(&self.new_query_input)
+            {
+                self.new_query_input = parsed_query;
+                if let Some(ori) = parsed_ori {
+                    self.new_query_orientation = ori;
+                }
+                if let Some(sort) = parsed_sort {
+                    self.new_query_sort_by = sort;
+                }
+            }
+
+            let enter_pressed =
+                input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(82.0, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(82.0);
+                        ui.label(RichText::new("Orientation").size(14.0).color(TEXT_MUTED));
+                    },
+                );
+                for ori in [
+                    Orientation::Landscape,
+                    Orientation::Portrait,
+                    Orientation::Squarish,
+                    Orientation::Any,
+                ] {
+                    if pill_button(ui, ori.label(), self.new_query_orientation == ori).clicked() {
+                        self.new_query_orientation = ori;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(82.0, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(82.0);
+                        ui.label(RichText::new("Sort by").size(14.0).color(TEXT_MUTED));
+                    },
+                );
+                for sort in [SortBy::Relevant, SortBy::Latest, SortBy::Curated] {
+                    if pill_button(ui, sort.label(), self.new_query_sort_by == sort).clicked() {
+                        self.new_query_sort_by = sort;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, "+ Add", 76.0).clicked() || enter_pressed {
+                        self.add_pending_search_query();
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_collections_card(&mut self, ui: &mut egui::Ui) {
+        let active_count = self.active_collection_count();
+        let pill = if active_count == 0 {
+            "Off".to_string()
+        } else {
+            format!("Active · {active_count}")
+        };
+        full_width_card(ui, |ui| {
+            card_header(
                 ui,
                 "Collections",
-                "Used alongside seasonal queries (or exclusively if seasonal mode is off).",
+                "Optional source: uncheck all collections to use search queries or seasonal mode only.",
+                active_count > 0,
+                &pill,
             );
 
             ui.horizontal_wrapped(|ui| {
@@ -1018,13 +1380,30 @@ impl eframe::App for SetupApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.render_api_card(ui);
+                        self.render_overview_card(ui);
+                        ui.add_space(12.0);
+                        group_heading(
+                            ui,
+                            "WALLPAPER SOURCES",
+                            "Where wallpapers are fetched from. Enable one or mix several.",
+                        );
+                        self.render_search_queries_card(ui);
+                        ui.add_space(12.0);
+                        self.render_collections_card(ui);
                         ui.add_space(12.0);
                         self.render_seasonal_card(ui);
                         ui.add_space(12.0);
+                        group_heading(
+                            ui,
+                            "RANKING & SCHEDULE",
+                            "How candidates are scored and how often your wallpaper updates.",
+                        );
+                        self.render_mood_quality_card(ui);
+                        ui.add_space(12.0);
                         self.render_schedule_card(ui);
                         ui.add_space(12.0);
-                        self.render_collections_card(ui);
+                        group_heading(ui, "SYSTEM & API", "Credentials and OS integration.");
+                        self.render_api_card(ui);
                         ui.add_space(12.0);
                         self.render_system_card(ui);
                         ui.add_space(8.0);
@@ -1060,7 +1439,7 @@ struct InfoApp {
 }
 
 impl InfoApp {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, data: &AppData) -> Self {
         let shared = Arc::new(Mutex::new(InfoShared {
             busy: false,
             status_error: None,
@@ -1076,15 +1455,24 @@ impl InfoApp {
             loaded_id: None,
             shared,
         };
-        app.reload_metadata();
+        app.apply_metadata(data);
         app
     }
 
     fn reload_metadata(&mut self) {
         let data = AppData::load().unwrap_or_default();
+        self.apply_metadata(&data);
+    }
+
+    fn apply_metadata(&mut self, data: &AppData) {
         self.season = Season::current(data.config.hemisphere);
         self.mood = selector::current_resolved_mood(data.config.mood);
-        self.wallpaper = manager::get_current_wallpaper().ok().flatten();
+        self.wallpaper = if data.history.is_empty() {
+            None
+        } else {
+            let idx = data.state.current_history_index.min(data.history.len() - 1);
+            data.history.get(idx).cloned()
+        };
 
         if let Some(w) = &self.wallpaper {
             if self.loaded_id.as_deref() != Some(w.id.as_str()) {
@@ -1117,9 +1505,7 @@ impl InfoApp {
             let Ok(img) = image::open(&path) else {
                 return;
             };
-            let resized = img
-                .resize(1120, 630, image::imageops::FilterType::Triangle)
-                .into_rgba8();
+            let resized = img.thumbnail(1120, 630).into_rgba8();
             let (w, h) = resized.dimensions();
             let color_image = egui::ColorImage::from_rgba_unmultiplied(
                 [w as usize, h as usize],

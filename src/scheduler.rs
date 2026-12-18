@@ -3,6 +3,31 @@ use crate::manager;
 use chrono::Utc;
 use std::time::Duration;
 
+/// Human-readable description of when the next automatic wallpaper update happens,
+/// e.g. `"Dec 18, 8:30 PM (in 23h 59m)"`, or `"Paused"` when the scheduler is paused.
+#[must_use]
+pub fn describe_next_run(next_run_at: &str, is_running: bool) -> String {
+    if !is_running {
+        return "Paused".to_string();
+    }
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(next_run_at) else {
+        return "Unknown".to_string();
+    };
+    let when = dt
+        .with_timezone(&chrono::Local)
+        .format("%b %-d, %-I:%M %p")
+        .to_string();
+    let mins = (dt.with_timezone(&Utc) - Utc::now()).num_minutes();
+    let rel = if mins <= 0 {
+        "due now".to_string()
+    } else if mins < 60 {
+        format!("in {mins}m")
+    } else {
+        format!("in {}h {}m", mins / 60, mins % 60)
+    };
+    format!("{when} ({rel})")
+}
+
 pub async fn start_background_task() {
     let mut interval = tokio::time::interval(Duration::from_mins(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

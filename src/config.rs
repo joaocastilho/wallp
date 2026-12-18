@@ -41,6 +41,231 @@ impl std::fmt::Display for Mood {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Orientation {
+    #[default]
+    Landscape,
+    Portrait,
+    Squarish,
+    Any,
+}
+
+impl Orientation {
+    /// Returns the Unsplash API `orientation` parameter value, or `None` for any orientation.
+    #[must_use]
+    pub const fn as_api_param(self) -> Option<&'static str> {
+        match self {
+            Self::Landscape => Some("landscape"),
+            Self::Portrait => Some("portrait"),
+            Self::Squarish => Some("squarish"),
+            Self::Any => None,
+        }
+    }
+
+    /// Human-readable display label for UI controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Landscape => "Landscape",
+            Self::Portrait => "Portrait",
+            Self::Squarish => "Squarish",
+            Self::Any => "Any",
+        }
+    }
+
+    /// Parse an orientation from CLI flags, URL query parameters, or user input.
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "landscape" => Some(Self::Landscape),
+            "portrait" => Some(Self::Portrait),
+            "squarish" | "square" => Some(Self::Squarish),
+            "any" | "all" => Some(Self::Any),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Orientation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Landscape => write!(f, "landscape"),
+            Self::Portrait => write!(f, "portrait"),
+            Self::Squarish => write!(f, "squarish"),
+            Self::Any => write!(f, "any"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortBy {
+    #[default]
+    Relevant,
+    Latest,
+    Curated,
+}
+
+impl SortBy {
+    /// Returns the Unsplash Search API `order_by` parameter value.
+    #[must_use]
+    pub const fn as_api_param(self) -> &'static str {
+        match self {
+            Self::Relevant => "relevant",
+            Self::Latest => "latest",
+            Self::Curated => "curated",
+        }
+    }
+
+    /// Human-readable display label matching Unsplash's UI terminology.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Relevant => "Relevance",
+            Self::Latest => "Newest",
+            Self::Curated => "Curated",
+        }
+    }
+
+    /// Parse a sort order from CLI flags, URL query parameters, or user input.
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "relevant" | "relevance" => Some(Self::Relevant),
+            "latest" | "newest" | "new" => Some(Self::Latest),
+            "curated" => Some(Self::Curated),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SortBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Relevant => write!(f, "relevant"),
+            Self::Latest => write!(f, "latest"),
+            Self::Curated => write!(f, "curated"),
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SearchQuery {
+    pub query: String,
+    #[serde(default)]
+    pub orientation: Orientation,
+    #[serde(default)]
+    pub sort_by: SortBy,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl SearchQuery {
+    /// Parse a raw user input — either a plain search string like `"oled 4k wallpaper"`
+    /// or an Unsplash search URL like
+    /// `"https://unsplash.com/s/photos/oled-4k-wallpaper?orientation=landscape&order_by=latest"`.
+    ///
+    /// Returns `(query, parsed_orientation, parsed_sort_by)` where parsed options are `Some`
+    /// only when explicitly found in the URL query parameters.
+    #[must_use]
+    pub fn parse_raw_input(raw: &str) -> Option<(String, Option<Orientation>, Option<SortBy>)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(marker_pos) = lower.find("unsplash.com/s/photos/") {
+            let after_marker = &trimmed[marker_pos + "unsplash.com/s/photos/".len()..];
+            let without_fragment = after_marker.split('#').next().unwrap_or(after_marker);
+            let (path_part, query_part) = without_fragment
+                .split_once('?')
+                .map_or((without_fragment, None), |(p, q)| (p, Some(q)));
+
+            let slug = path_part.split('/').next().unwrap_or("");
+            let decoded = percent_decode(slug).replace(['-', '+'], " ");
+            let normalized_query = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized_query.is_empty() {
+                return None;
+            }
+
+            let mut parsed_orientation = None;
+            let mut parsed_sort = None;
+            if let Some(qs) = query_part {
+                for pair in qs.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = percent_decode(v.trim());
+                        match key.as_str() {
+                            "orientation" => {
+                                if let Some(ori) = Orientation::parse_str(&val) {
+                                    parsed_orientation = Some(ori);
+                                }
+                            }
+                            "order_by" | "sort" | "sort_by" => {
+                                if let Some(sort) = SortBy::parse_str(&val) {
+                                    parsed_sort = Some(sort);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            return Some((normalized_query, parsed_orientation, parsed_sort));
+        }
+
+        let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            return None;
+        }
+        Some((normalized, None, None))
+    }
+
+    /// Construct a `SearchQuery` from raw text or an Unsplash search URL, using defaults
+    /// whenever orientation or sort order are not specified in the URL.
+    #[must_use]
+    pub fn from_input(
+        raw: &str,
+        default_orientation: Orientation,
+        default_sort: SortBy,
+    ) -> Option<Self> {
+        let (query, url_ori, url_sort) = Self::parse_raw_input(raw)?;
+        Some(Self {
+            query,
+            orientation: url_ori.unwrap_or(default_orientation),
+            sort_by: url_sort.unwrap_or(default_sort),
+            enabled: true,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AppData {
     pub config: Config,
@@ -57,6 +282,7 @@ pub struct Config {
     pub unsplash_access_key: String,
     pub collections: Vec<String>,
     pub custom_collections: Vec<(String, String)>,
+    pub search_queries: Vec<SearchQuery>,
     pub interval_minutes: u64,
     pub retention_days: Option<u64>,
     pub lockscreen_enabled: bool,
@@ -68,7 +294,24 @@ pub struct Config {
     pub min_width: u32,
 }
 
-impl Config {}
+impl Config {
+    /// Returns all enabled search queries with non-empty query strings.
+    #[must_use]
+    pub fn enabled_search_queries(&self) -> Vec<&SearchQuery> {
+        self.search_queries
+            .iter()
+            .filter(|q| q.enabled && !q.query.trim().is_empty())
+            .collect()
+    }
+
+    /// Returns `true` if at least one wallpaper source (collection, search query, or seasonal mode) is active.
+    #[must_use]
+    pub fn has_any_source(&self) -> bool {
+        !self.collections.is_empty()
+            || !self.enabled_search_queries().is_empty()
+            || self.seasonal_enabled
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct State {
@@ -101,6 +344,7 @@ impl Default for Config {
                 "894".to_string(),
             ],
             custom_collections: Vec::new(),
+            search_queries: Vec::new(),
             interval_minutes: 1440,
             retention_days: Some(7),
             lockscreen_enabled: true,
@@ -575,5 +819,89 @@ mod tests {
             "current"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_search_query_parse_unsplash_url() {
+        let parsed = SearchQuery::from_input(
+            "https://unsplash.com/s/photos/oled-4k-wallpaper?orientation=landscape",
+            Orientation::Any,
+            SortBy::Relevant,
+        );
+        assert_eq!(
+            parsed,
+            Some(SearchQuery {
+                query: "oled 4k wallpaper".to_string(),
+                orientation: Orientation::Landscape,
+                sort_by: SortBy::Relevant,
+                enabled: true,
+            })
+        );
+
+        let parsed_latest = SearchQuery::from_input(
+            "https://unsplash.com/s/photos/dark%20minimal?orientation=portrait&order_by=latest",
+            Orientation::Landscape,
+            SortBy::Relevant,
+        );
+        assert_eq!(
+            parsed_latest,
+            Some(SearchQuery {
+                query: "dark minimal".to_string(),
+                orientation: Orientation::Portrait,
+                sort_by: SortBy::Latest,
+                enabled: true,
+            })
+        );
+
+        let parsed_curated = SearchQuery::from_input(
+            "https://unsplash.com/s/photos/oled-4k-wallpaper?order_by=curated&orientation=landscape",
+            Orientation::Any,
+            SortBy::Relevant,
+        );
+        assert_eq!(
+            parsed_curated,
+            Some(SearchQuery {
+                query: "oled 4k wallpaper".to_string(),
+                orientation: Orientation::Landscape,
+                sort_by: SortBy::Curated,
+                enabled: true,
+            })
+        );
+
+        let plain = SearchQuery::from_input(
+            "  cyberpunk   city  ",
+            Orientation::Squarish,
+            SortBy::Curated,
+        );
+        assert_eq!(
+            plain,
+            Some(SearchQuery {
+                query: "cyberpunk city".to_string(),
+                orientation: Orientation::Squarish,
+                sort_by: SortBy::Curated,
+                enabled: true,
+            })
+        );
+
+        assert!(SearchQuery::from_input("   ", Orientation::Landscape, SortBy::Relevant).is_none());
+    }
+
+    #[test]
+    fn test_config_has_any_source_with_search_queries_only() {
+        let mut cfg = Config::default();
+        cfg.collections.clear();
+        cfg.seasonal_enabled = false;
+        assert!(!cfg.has_any_source());
+
+        cfg.search_queries.push(SearchQuery {
+            query: "oled 4k wallpaper".to_string(),
+            orientation: Orientation::Landscape,
+            sort_by: SortBy::Relevant,
+            enabled: false,
+        });
+        assert!(!cfg.has_any_source());
+
+        cfg.search_queries[0].enabled = true;
+        assert!(cfg.has_any_source());
     }
 }

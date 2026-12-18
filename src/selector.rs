@@ -1,4 +1,4 @@
-use crate::config::{Hemisphere, Mood};
+use crate::config::{Hemisphere, Mood, Orientation, SortBy};
 use crate::unsplash::UnsplashPhoto;
 use chrono::{Datelike, Timelike};
 use std::collections::HashSet;
@@ -196,6 +196,8 @@ pub struct SelectionContext {
     pub seasonal_enabled: bool,
     pub season: Season,
     pub mood: Mood,
+    pub orientation: Orientation,
+    pub sort_by: Option<SortBy>,
     pub min_width: u32,
     pub history_ids: HashSet<String>,
     pub blocked_ids: HashSet<String>,
@@ -315,11 +317,15 @@ pub fn is_off_season(photo: &UnsplashPhoto, season: Season) -> bool {
 pub fn score_photo(photo: &UnsplashPhoto, ctx: &SelectionContext) -> f64 {
     let mut score = 0.0;
 
-    // 1. Resolution check
-    if let Some(width) = photo.width {
-        if width >= ctx.min_width {
+    // 1. Resolution check (compare longest target dimension against min_width)
+    let primary_dim = match ctx.orientation {
+        Orientation::Portrait => photo.height.or(photo.width),
+        Orientation::Landscape | Orientation::Squarish | Orientation::Any => photo.width,
+    };
+    if let Some(dim) = primary_dim {
+        if dim >= ctx.min_width {
             score += 20.0;
-            if width >= 3840 {
+            if dim >= 3840 {
                 score += 5.0;
             }
         } else {
@@ -327,17 +333,40 @@ pub fn score_photo(photo: &UnsplashPhoto, ctx: &SelectionContext) -> f64 {
         }
     }
 
-    // 2. Widescreen aspect ratio preference (centered around 16:9 ≈ 1.778)
+    // 2. Orientation-aware aspect ratio preference
     if let (Some(width), Some(height)) = (photo.width, photo.height)
         && height > 0
     {
         let aspect = f64::from(width) / f64::from(height);
-        if (1.45..=2.45).contains(&aspect) {
-            score += 20.0 - (aspect - 1.778).abs() * 10.0;
-        } else if aspect > 1.0 {
-            score -= 15.0;
-        } else {
-            score -= 50.0;
+        match ctx.orientation {
+            Orientation::Landscape => {
+                // Widescreen preference centered around 16:9 ≈ 1.778
+                if (1.45..=2.45).contains(&aspect) {
+                    score += 20.0 - (aspect - 1.778).abs() * 10.0;
+                } else if aspect > 1.0 {
+                    score -= 15.0;
+                } else {
+                    score -= 50.0;
+                }
+            }
+            Orientation::Portrait => {
+                // Vertical preference centered around 9:16 = 0.5625
+                if (0.40..=0.80).contains(&aspect) {
+                    score += 20.0 - (aspect - 0.5625).abs() * 25.0;
+                } else if aspect < 1.0 {
+                    score -= 15.0;
+                } else {
+                    score -= 50.0;
+                }
+            }
+            Orientation::Squarish => {
+                if (0.80..=1.25).contains(&aspect) {
+                    score += 20.0 - (aspect - 1.0).abs() * 20.0;
+                } else {
+                    score -= 20.0;
+                }
+            }
+            Orientation::Any => {}
         }
     }
 
@@ -364,8 +393,11 @@ pub fn score_photo(photo: &UnsplashPhoto, ctx: &SelectionContext) -> f64 {
         }
     }
 
-    // 4. Community quality / engagement (log-scaled so viral hits don't monopolize)
-    if let Some(likes) = photo.likes {
+    // 4. Community quality / engagement (log-scaled so viral hits don't monopolize;
+    // skipped for `SortBy::Latest` where newly uploaded photos naturally have few likes)
+    if ctx.sort_by != Some(SortBy::Latest)
+        && let Some(likes) = photo.likes
+    {
         let likes_bonus = (f64::from(likes) + 1.0).ln() * 2.5;
         score += likes_bonus.min(15.0);
     }
@@ -390,16 +422,34 @@ pub fn score_photo(photo: &UnsplashPhoto, ctx: &SelectionContext) -> f64 {
     score
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn search_rank_bonus(orig_index: usize, total: usize, sort_by: Option<SortBy>) -> f64 {
+    let weight = match sort_by {
+        Some(SortBy::Latest) => 28.0,
+        Some(SortBy::Relevant | SortBy::Curated) => 14.0,
+        None => return 0.0,
+    };
+    if total <= 1 {
+        return weight;
+    }
+    let denom = (total - 1) as f64;
+    let remaining = (total - 1).saturating_sub(orig_index) as f64;
+    (remaining / denom) * weight
+}
+
 /// Filter and pick the highest-scoring wallpaper from a batch of Unsplash candidates.
 #[must_use]
 pub fn select_best_photo(
     candidates: Vec<UnsplashPhoto>,
     ctx: &SelectionContext,
 ) -> Option<UnsplashPhoto> {
-    // Hard filter: exclude blocked IDs and photos already in history
-    let fresh: Vec<UnsplashPhoto> = candidates
+    let total = candidates.len();
+
+    // Hard filter: exclude blocked IDs and photos already in history, preserving original API rank
+    let fresh: Vec<(usize, UnsplashPhoto)> = candidates
         .into_iter()
-        .filter(|p| !ctx.blocked_ids.contains(&p.id) && !ctx.history_ids.contains(&p.id))
+        .enumerate()
+        .filter(|(_, p)| !ctx.blocked_ids.contains(&p.id) && !ctx.history_ids.contains(&p.id))
         .collect();
 
     if fresh.is_empty() {
@@ -408,9 +458,9 @@ pub fn select_best_photo(
 
     // Filter out off-season photos when seasonal mode is active
     let pool = if ctx.seasonal_enabled {
-        let in_season: Vec<UnsplashPhoto> = fresh
+        let in_season: Vec<(usize, UnsplashPhoto)> = fresh
             .iter()
-            .filter(|p| !is_off_season(p, ctx.season))
+            .filter(|(_, p)| !is_off_season(p, ctx.season))
             .cloned()
             .collect();
         if in_season.is_empty() {
@@ -427,11 +477,13 @@ pub fn select_best_photo(
         fresh
     };
 
-    pool.into_iter().max_by(|a, b| {
-        let sa = score_photo(a, ctx);
-        let sb = score_photo(b, ctx);
-        sa.total_cmp(&sb)
-    })
+    pool.into_iter()
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            let sa = score_photo(a, ctx) + search_rank_bonus(*idx_a, total, ctx.sort_by);
+            let sb = score_photo(b, ctx) + search_rank_bonus(*idx_b, total, ctx.sort_by);
+            sa.total_cmp(&sb)
+        })
+        .map(|(_, photo)| photo)
 }
 
 #[cfg(test)]
@@ -540,6 +592,8 @@ mod tests {
             seasonal_enabled: true,
             season: Season::Winter,
             mood: Mood::Dark,
+            orientation: Orientation::Landscape,
+            sort_by: None,
             min_width: 1920,
             history_ids: HashSet::new(),
             blocked_ids: HashSet::new(),
@@ -583,6 +637,8 @@ mod tests {
             seasonal_enabled: true,
             season: Season::Winter,
             mood: Mood::Any,
+            orientation: Orientation::Landscape,
+            sort_by: None,
             min_width: 1920,
             history_ids: HashSet::from(["history_id".to_string()]),
             blocked_ids: HashSet::from(["blocked_id".to_string()]),
@@ -626,6 +682,8 @@ mod tests {
             seasonal_enabled: false,
             season: Season::Winter,
             mood: Mood::Dark,
+            orientation: Orientation::Landscape,
+            sort_by: None,
             min_width: 1920,
             history_ids: HashSet::new(),
             blocked_ids: HashSet::new(),
@@ -670,5 +728,77 @@ mod tests {
         }
         // Should cover many distinct buckets, never stuck at 0
         assert!(rolls.len() > 25);
+    }
+
+    #[test]
+    fn test_portrait_orientation_prefers_vertical_photo() {
+        let landscape = make_photo(
+            "land",
+            Some("OLED wallpaper"),
+            None,
+            Some(3840),
+            Some(2160),
+            Some("#101010"),
+            Some(500),
+        );
+        let portrait = make_photo(
+            "port",
+            Some("OLED wallpaper"),
+            None,
+            Some(2160),
+            Some(3840),
+            Some("#101010"),
+            Some(50),
+        );
+
+        let ctx = SelectionContext {
+            seasonal_enabled: false,
+            season: Season::Winter,
+            mood: Mood::Any,
+            orientation: Orientation::Portrait,
+            sort_by: Some(SortBy::Relevant),
+            min_width: 1920,
+            history_ids: HashSet::new(),
+            blocked_ids: HashSet::new(),
+        };
+
+        let chosen = select_best_photo(vec![landscape, portrait], &ctx);
+        assert_eq!(chosen.map(|p| p.id), Some("port".to_string()));
+    }
+
+    #[test]
+    fn test_latest_sort_favors_newest_top_result() {
+        let newest = make_photo(
+            "newest",
+            Some("OLED 4k"),
+            None,
+            Some(3840),
+            Some(2160),
+            Some("#101010"),
+            Some(0),
+        );
+        let older_viral = make_photo(
+            "older_viral",
+            Some("OLED 4k"),
+            None,
+            Some(3840),
+            Some(2160),
+            Some("#101010"),
+            Some(5000),
+        );
+
+        let ctx = SelectionContext {
+            seasonal_enabled: false,
+            season: Season::Winter,
+            mood: Mood::Any,
+            orientation: Orientation::Landscape,
+            sort_by: Some(SortBy::Latest),
+            min_width: 1920,
+            history_ids: HashSet::new(),
+            blocked_ids: HashSet::new(),
+        };
+
+        let chosen = select_best_photo(vec![newest, older_viral], &ctx);
+        assert_eq!(chosen.map(|p| p.id), Some("newest".to_string()));
     }
 }

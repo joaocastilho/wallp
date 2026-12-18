@@ -1,3 +1,4 @@
+use crate::config::{Orientation, SortBy};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::Path;
@@ -57,6 +58,15 @@ pub struct UnsplashLinks {
     pub html: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnsplashSearchResponse {
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub total_pages: u32,
+    pub results: Vec<UnsplashPhoto>,
+}
+
 pub struct UnsplashClient {
     client: reqwest::Client,
     access_key: String,
@@ -78,8 +88,8 @@ impl UnsplashClient {
         }
     }
 
-    /// Fetch a batch of random landscape photos from Unsplash using either a search query
-    /// or a list of collection IDs.
+    /// Fetch a batch of random photos from Unsplash using either a search query
+    /// or a list of collection IDs, filtered by `orientation`.
     ///
     /// # Errors
     ///
@@ -89,21 +99,22 @@ impl UnsplashClient {
         &self,
         collections: &[String],
         query: Option<&str>,
+        orientation: Orientation,
         count: usize,
     ) -> Result<Vec<UnsplashPhoto>> {
         let url = "https://api.unsplash.com/photos/random";
         let clamped_count = count.clamp(1, 30).to_string();
         let collection_str = collections.join(",");
 
-        let mut params: Vec<(&str, &str)> = vec![
-            ("orientation", "landscape"),
-            ("count", clamped_count.as_str()),
-        ];
+        let mut params: Vec<(&str, &str)> = vec![("count", clamped_count.as_str())];
+        if let Some(ori) = orientation.as_api_param() {
+            params.push(("orientation", ori));
+        }
 
         if let Some(q) = query
             && !q.trim().is_empty()
         {
-            params.push(("query", q));
+            params.push(("query", q.trim()));
         } else if !collection_str.is_empty() {
             params.push(("collections", collection_str.as_str()));
         }
@@ -135,6 +146,67 @@ impl UnsplashClient {
         Ok(photos)
     }
 
+    /// Search photos on Unsplash using `/search/photos` with query, orientation, and sort order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query is empty, the network request fails, the API returns an error
+    /// status code, or the response cannot be parsed.
+    pub async fn search_photos(
+        &self,
+        query: &str,
+        orientation: Orientation,
+        sort_by: SortBy,
+        page: u32,
+        per_page: usize,
+    ) -> Result<UnsplashSearchResponse> {
+        let trimmed_query = query.trim();
+        if trimmed_query.is_empty() {
+            anyhow::bail!("Search query cannot be empty");
+        }
+
+        let url = "https://api.unsplash.com/search/photos";
+        let page_str = page.max(1).to_string();
+        let per_page_str = per_page.clamp(1, 30).to_string();
+
+        let mut params: Vec<(&str, &str)> = vec![
+            ("query", trimmed_query),
+            ("page", page_str.as_str()),
+            ("per_page", per_page_str.as_str()),
+            ("order_by", sort_by.as_api_param()),
+        ];
+
+        if let Some(ori) = orientation.as_api_param() {
+            params.push(("orientation", ori));
+        }
+
+        let response = self
+            .client
+            .get(url)
+            .header("Authorization", format!("Client-ID {}", self.access_key))
+            .query(&params)
+            .send()
+            .await
+            .context("Failed to send Unsplash search request")?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Unsplash Search API Error {status}: {text}");
+        }
+
+        let search_resp: UnsplashSearchResponse = response
+            .json()
+            .await
+            .context("Failed to parse Unsplash search response")?;
+
+        if search_resp.results.is_empty() {
+            anyhow::bail!("No photos returned for search query '{trimmed_query}'");
+        }
+
+        Ok(search_resp)
+    }
+
     ///
     /// # Errors
     ///
@@ -142,7 +214,9 @@ impl UnsplashClient {
     /// or if the API returns an error status code.
     #[allow(dead_code)]
     pub async fn fetch_random(&self, collections: &[String]) -> Result<UnsplashPhoto> {
-        let photos = self.fetch_random_batch(collections, None, 1).await?;
+        let photos = self
+            .fetch_random_batch(collections, None, Orientation::Landscape, 1)
+            .await?;
         photos.into_iter().next().context("No photos returned")
     }
 
@@ -304,6 +378,37 @@ mod tests {
             photo.download_url(),
             "https://images.unsplash.com/photo-123?ixid=abc&w=3840&q=85&fm=jpg&fit=max"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unsplash_search_response_deserialization() -> anyhow::Result<()> {
+        let json = r##"{
+            "total": 42,
+            "total_pages": 2,
+            "results": [
+                {
+                    "id": "oled1",
+                    "description": "Deep black OLED abstract",
+                    "width": 3840,
+                    "height": 2160,
+                    "color": "#050505",
+                    "likes": 150,
+                    "urls": {
+                        "full": "https://example.com/oled1_full.jpg",
+                        "raw": "https://images.unsplash.com/oled1"
+                    },
+                    "user": { "name": "Artist" },
+                    "links": { "html": "https://unsplash.com/photos/oled1" }
+                }
+            ]
+        }"##;
+
+        let resp: UnsplashSearchResponse = serde_json::from_str(json)?;
+        assert_eq!(resp.total, 42);
+        assert_eq!(resp.total_pages, 2);
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].id, "oled1");
         Ok(())
     }
 }
